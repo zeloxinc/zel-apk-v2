@@ -32,110 +32,108 @@ export function CreateShopWizard() {
   const bump = (n: WizardStep) => setStep(n);
 
   async function handleCreate() {
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      const localProfile = await db.selectFirst<LocalProfile>(
-        "SELECT profile_user_id FROM profiles LIMIT 1"
-      );
-
-      const { data: authData } = await supabase.auth.getUser();
-      const userId = authData?.user?.id ?? localProfile?.profile_user_id;
-
-      if (!userId) {
-        const tables = [
-          "shops",
-          "profiles",
-          "settings",
-          "products",
-          "variants",
-          "sale_receipts",
-          "sale_items",
-          "deletions_outbox",
-        ];
-
-        for (const table of tables) {
-          await db.run(`DELETE FROM ${table};`);
+      setIsLoading(true);
+      setError(null);
+  
+      try {
+        const { data: authData, error: authError } = await supabase.auth.getUser();
+        let userId = authData?.user?.id ?? null;
+  
+        if (!userId) {
+          const localProfile = await db.selectFirst<{ profile_user_id: string }>(
+            "SELECT profile_user_id FROM staff_profiles LIMIT 1"
+          );
+          userId = localProfile?.profile_user_id ?? null;
         }
-        router.replace("/(auth)/login");
-        throw new Error("User session not found. Please log in again.");
-      }
-
-      // Step 0: Create shop on Supabase
-      setLoadStep(0);
-      const { data: shopData, error: shopError } = await supabase
-        .from("shops")
-        .insert({
-          shop_name: shopName,
-          shop_phone_number: phone,
-          shop_business_email: businessEmail,
-          shop_location_county: county,
-          shop_location_city: city,
-          shop_location_street: street,
-          shop_location_country: "Kenya",
-        })
-        .select("shop_id")
-        .single();
-
-      if (shopError || !shopData) {
-        throw new Error(shopError?.message || "Failed to create shop in Supabase.");
-      }
-
-      const newShopId = shopData.shop_id;
-
-      // Step 1: Assign user as owner/staff in Supabase
-      setLoadStep(1);
-      const { data: roleData } = await supabase
-        .from("staff_roles")
-        .select("role_id")
-        .or("role_name.ilike.%owner%,role_name.ilike.%admin%")
-        .limit(1);
-
-      const roleId = roleData?.[0]?.role_id ?? 1;
-
-      const { error: staffError } = await supabase.from("staff").insert({
-        staff_shop_id: newShopId,
-        staff_profile_id: userId,
-        staff_role_id: roleId,
-      });
-
-      if (staffError) {
-        await supabase.from("staff").insert({
+  
+        if (authError || !userId) {
+          await db.execAsync(`
+            DELETE FROM sale_items;
+            DELETE FROM sale_receipts;
+            DELETE FROM product_variants;
+            DELETE FROM product_types;
+            DELETE FROM categories;
+            DELETE FROM staff;
+            DELETE FROM shops;
+            DELETE FROM staff_profiles;
+            DELETE FROM settings;
+            DELETE FROM deletions_outbox;
+          `);
+          router.replace("/(auth)/login");
+          throw new Error("User session not found. Please log in again.");
+        }
+  
+        // Step 0: Create shop on Supabase
+        setLoadStep(0);
+        const { data: shopData, error: shopError } = await supabase
+          .from("shops")
+          .insert({
+            shop_name: shopName.trim(),
+            shop_phone_number: phone.trim() || null,
+            shop_business_email: businessEmail.trim().toLowerCase() || null,
+            shop_location_county: county.trim() || null,
+            shop_location_city: city.trim() || null,
+            shop_location_street: street.trim() || null,
+            shop_location_country: "Kenya",
+          })
+          .select("shop_id")
+          .single();
+  
+        if (shopError || !shopData) {
+          throw new Error(shopError?.message || "Failed to create shop in Supabase.");
+        }
+  
+        const newShopId = shopData.shop_id;
+  
+        // Step 1: Assign user as Owner in Supabase staff table
+        setLoadStep(1);
+        const { data: roleData } = await supabase
+          .from("staff_roles")
+          .select("role_id")
+          .eq("role_name", "Owner")
+          .single();
+  
+        const ownerRoleId = roleData?.role_id ?? 1;
+  
+        const { error: staffError } = await supabase.from("staff").insert({
           staff_shop_id: newShopId,
           staff_user_id: userId,
-          staff_role_id: roleId,
+          staff_role_id: ownerRoleId,
+          staff_is_active: true,
         });
-      }
-
-      // Step 2: Seed Supabase sample data if requested
-      setLoadStep(2);
-      if (loadSamples) {
-        const { error: rpcError } = await supabase.rpc(
-          "load_sample_products_for_shop",
-          { target_shop_id: newShopId }
-        );
-
-        if (rpcError) {
-          console.error("RPC Error seeding sample products:", rpcError);
-          throw new Error(`Failed to seed sample products: ${rpcError.message}`);
+  
+        if (staffError) {
+          throw new Error(`Failed to assign shop owner: ${staffError.message}`);
         }
+  
+        // Step 2: Seed Supabase sample data if requested
+        setLoadStep(2);
+        if (loadSamples) {
+          const { error: rpcError } = await supabase.rpc(
+            "load_sample_products_for_shop",
+            { target_shop_id: newShopId }
+          );
+  
+          if (rpcError) {
+            console.error("RPC Error seeding sample products:", rpcError);
+            throw new Error(`Failed to seed sample products: ${rpcError.message}`);
+          }
+        }
+  
+        await new Promise((r) => setTimeout(r, 300));
+  
+        // Step 3: Fetch all newly created data (including samples) into local SQLite
+        setLoadStep(3);
+        await seedLocalDatabase(userId, newShopId);
+  
+        // Navigate to the dashboard replacing the stack so user can't navigate back
+        router.replace("/");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setIsLoading(false);
       }
-
-      await new Promise((r) => setTimeout(r, 300));
-
-      // Step 3: Fetch all newly created data (including samples) into local SQLite
-      setLoadStep(3);
-      await seedLocalDatabase(userId, newShopId);
-
-      // Navigate to the dashboard replacing the stack so user can't navigate back
-      router.replace("/");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
-      setIsLoading(false);
     }
-  }
-
+  
   if (isLoading) return <CreateShopLoading currentStep={loadStep} />;
 
   return (

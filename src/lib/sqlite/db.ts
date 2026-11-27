@@ -1,9 +1,5 @@
 import * as SQLite from "expo-sqlite";
 
-// ============================================================================
-// Interfaces
-// ============================================================================
-
 export interface LocalShop {
   shop_id: string;
   shop_name: string;
@@ -73,10 +69,7 @@ export interface LocalDeletion {
   column_name: string;
 }
 
-// ============================================================================
 // Database Initialization
-// ============================================================================
-
 export const initOfflineDatabase = async (): Promise<SQLite.SQLiteDatabase> => {
   const database = await SQLite.openDatabaseAsync("ZelshopOfflineDB.db");
 
@@ -206,6 +199,12 @@ export const initOfflineDatabase = async (): Promise<SQLite.SQLiteDatabase> => {
       table_name TEXT NOT NULL,
       column_name TEXT NOT NULL
     );
+
+    -- 13. LOCAL APP SETTINGS
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY NOT NULL,
+      value TEXT
+    );
   `);
 
   await database.execAsync(`
@@ -224,10 +223,7 @@ export const initOfflineDatabase = async (): Promise<SQLite.SQLiteDatabase> => {
   return database;
 };
 
-// ============================================================================
 // Database Singleton & Query Helper Wrapper
-// ============================================================================
-
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
 export const getDatabase = (): Promise<SQLite.SQLiteDatabase> => {

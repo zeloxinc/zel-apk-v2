@@ -142,28 +142,21 @@ export function SignUpScreen() {
       }
   
       await db.run(
-        `INSERT OR REPLACE INTO profiles (
+        `INSERT OR REPLACE INTO staff_profiles (
           profile_user_id, 
-          staff_id, 
-          profile_full_name, 
-          role_name, 
-          shop_id
-        ) VALUES (?, ?, ?, ?, ?)`,
-        [
-          user.id,
-          user.id,             
-          fullName,
-          "OWNER",             
-          "pending_shop_id"   
-        ]
+          profile_full_name,
+          profile_phone_number
+        ) VALUES (?, ?, ?)`,
+        [ user.id, fullName, formattedPhone ]
       );
   
       await db.run(
-        `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?), (?, ?)`,
+        `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?), (?, ?), (?, ?)`,
         [
+          "current_user_id", user.id,
           "user_email", cleanEmail,
           "user_phone", formattedPhone
-        ]
+        ] // todo: remember email and phone to clear when logout
       );
   
       router.replace("/choose-path");

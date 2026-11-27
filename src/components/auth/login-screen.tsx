@@ -41,8 +41,8 @@ export function LoginScreen() {
   }
 
   async function handleUnlock() {
-    if (pin.length < 4) {
-      setError("Enter all 4 digits.");
+    if (pin.length < 6) {
+      setError("Enter all 6 digits.");
       return;
     }
   
