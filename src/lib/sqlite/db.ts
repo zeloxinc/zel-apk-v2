@@ -233,7 +233,6 @@ export const getDatabase = (): Promise<SQLite.SQLiteDatabase> => {
   return dbPromise;
 };
 
-
 export const db = {
   async selectAll<T>(query: string, params: unknown[] = []): Promise<T[]> {
     const instance = await getDatabase();
@@ -251,6 +250,10 @@ export const db = {
     return await instance.runAsync(query, params as SQLite.SQLiteBindParams);
   },
 
+  async exec(sql: string): Promise<void> {
+    const instance = await getDatabase();
+    await instance.execAsync(sql);
+  },
   /**
    * Executes a set of operations inside an atomic transaction.
    * If any query fails, all changes are rolled back automatically.
@@ -264,3 +267,24 @@ export const db = {
     return result!;
   },
 };
+
+export async function wipeAllTables(instance: SQLite.SQLiteDatabase): Promise<void> {
+  await instance.execAsync(`
+    DELETE FROM sale_items;
+    DELETE FROM sale_receipts;
+    DELETE FROM product_variants;
+    DELETE FROM product_types;
+    DELETE FROM categories;
+    DELETE FROM staff;
+    DELETE FROM shops;
+    DELETE FROM staff_profiles;
+    DELETE FROM staff_invites;
+    DELETE FROM deletions_outbox;
+    DELETE FROM settings;
+  `);
+}
+
+export async function clearLocalData(): Promise<void> {
+  await wipeAllTables(await getDatabase());
+}
+

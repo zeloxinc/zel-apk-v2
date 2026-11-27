@@ -9,7 +9,7 @@ import { StepSampleProducts } from "./step-sample-products";
 import { CreateShopLoading } from "./create-shop-loading";
 
 import { supabase } from "@/lib/db/supabase";
-import { db, LocalProfile } from "@/lib/sqlite/db";
+import { db,  } from "@/lib/sqlite/db";
 import { seedLocalDatabase } from "@/lib/sqlite/fetchAllData";
 
 type WizardStep = 1 | 2 | 3 | 4;
@@ -132,7 +132,7 @@ export function CreateShopWizard() {
         setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
         setIsLoading(false);
       }
-    }
+  }
   
   if (isLoading) return <CreateShopLoading currentStep={loadStep} />;
 

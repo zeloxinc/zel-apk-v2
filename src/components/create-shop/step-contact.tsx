@@ -1,8 +1,10 @@
-import { View } from "react-native";
+import { useState } from "react";
+import { View, TextInput } from "react-native";
 import { Text } from "@/components/ui/text";
 import { ProgressHeader } from "./progress-header";
 import { WizardStepLayout } from "./wizard-step-layout";
 import { AuthTextField } from "@/components/auth/auth-text-field";
+import { validatePhone, isValidEmail } from "@/lib/validatetion";
 
 interface Props {
   phone: string;
@@ -12,10 +14,6 @@ interface Props {
   onNext: () => void;
 }
 
-// TODO: add custom phone number error handling  validate length as
-// the person types (matching the pattern used in the signup screen's
-// validatePhone), not just gate the Continue button on non-empty.
-
 export function StepContact({
   phone,
   setPhone,
@@ -23,8 +21,26 @@ export function StepContact({
   setBusinessEmail,
   onNext,
 }: Props) {
+  const [phoneTouched, setPhoneTouched] = useState(false);
+
+  const phoneError =
+    phone.length === 0
+      ? null
+      : !/^[71]/.test(phone)
+      ? "Phone number must start with 7 or 1."
+      : phoneTouched && phone.length !== 9
+      ? "Phone number must be exactly 9 digits."
+      : null;
+
+  const emailError =
+    businessEmail.trim() && !isValidEmail(businessEmail)
+      ? "Enter a valid email address."
+      : undefined;
+
+  const canContinue = validatePhone(phone) === null && !emailError;
+
   return (
-    <WizardStepLayout ctaLabel="Continue" onCta={onNext} ctaDisabled={!phone.trim()}>
+    <WizardStepLayout ctaLabel="Continue" onCta={onNext} ctaDisabled={!canContinue}>
       <ProgressHeader step={2} />
 
       <Text className="font-heading text-2xl leading-tight text-neutral-900 mb-1">
@@ -39,20 +55,28 @@ export function StepContact({
           <Text className="text-xs font-heading uppercase tracking-wide text-neutral-500">
             Phone number
           </Text>
-          <View className="flex-row items-center h-12 rounded-2xl border border-neutral-200 bg-neutral-50 overflow-hidden">
-            <Text className="px-4 text-sm font-secondary text-neutral-500">+254</Text>
-            <View className="flex-1">
-              <AuthTextField
-                label=""
-                placeholder="712345678"
-                keyboardType="numeric"
-                maxLength={9}
-                value={phone}
-                onChangeText={setPhone}
-                autoFocus
-              />
-            </View>
+          <View
+            className={`flex-row items-center h-12 rounded-xl border bg-neutral-50 px-3 ${
+              phoneError ? "border-red-400" : "border-neutral-200"
+            }`}
+          >
+            <Text className="text-sm font-secondary text-neutral-500 mr-2">+254</Text>
+            <View className="h-4 w-px bg-neutral-300 mr-3" />
+            <TextInput
+              placeholder="712345678"
+              placeholderTextColor="#A3A3A3"
+              keyboardType="numeric"
+              maxLength={9}
+              value={phone}
+              onChangeText={(v) => setPhone(v.replace(/\D/g, "").slice(0, 9))}
+              onBlur={() => setPhoneTouched(true)}
+              autoFocus
+              className="flex-1 h-full text-neutral-900 font-primary text-sm"
+            />
           </View>
+          {phoneError && (
+            <Text className="text-[11px] text-red-500 font-heading">{phoneError}</Text>
+          )}
         </View>
 
         <AuthTextField
@@ -62,6 +86,7 @@ export function StepContact({
           autoCapitalize="none"
           value={businessEmail}
           onChangeText={setBusinessEmail}
+          error={emailError}
         />
       </View>
     </WizardStepLayout>

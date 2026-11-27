@@ -1,16 +1,15 @@
 import "../global.css";
 
-import { Stack } from "expo-router";
+import { Stack, useRouter, useRootNavigationState } from "expo-router";
 import { PortalHost } from "@rn-primitives/portal";
 import { useFonts } from "expo-font";
 import { StatusBar } from "expo-status-bar";
-import { ThemeProvider } from "expo-router/react-navigation"; 
+import { ThemeProvider } from "expo-router/react-navigation";
 import React, { useEffect, useState } from "react";
-import { View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import { checkAuthStatus } from "@/lib/hooks/outh-check";
-import { useRouter } from "expo-router";
 
-import { vars, useColorScheme } from "nativewind";                          
+import { vars, useColorScheme } from "nativewind";
 
 import {
   BricolageGrotesque_400Regular,
@@ -23,14 +22,14 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 const lightThemeVars = vars({
   "--background": "0 0% 100%",
   "--foreground": "0 0% 0%",
-  "--primary": "0 0% 0%",         
+  "--primary": "0 0% 0%",
   "--primary-foreground": "0 0% 100%",
 });
 
 const darkThemeVars = vars({
   "--background": "0 0% 0%",
   "--foreground": "0 0% 100%",
-  "--primary": "0 0% 100%",       
+  "--primary": "0 0% 100%",
   "--primary-foreground": "0 0% 0%",
 });
 
@@ -69,25 +68,18 @@ const DARK_THEME = {
 
 export default function RootLayout() {
   const router = useRouter();
-  
-    useEffect(() => {
-      async function determineRoute() {
-        const targetRoute = await checkAuthStatus();
-        router.replace(targetRoute);
-      }
-  
-      determineRoute();
-    }, [router]);
-  
-  const { setColorScheme, colorScheme } = useColorScheme(); 
-  const [isMounted, setIsMounted] = useState(false);
+  // Has a value (with a key) only once <Stack /> below is actually mounted.
+  const rootNav = useRootNavigationState();
+  const { setColorScheme, colorScheme } = useColorScheme();
+  // true once the first auth redirect has happened (covers the initial route flash)
+  const [routed, setRouted] = useState(false);
 
   // Makes the theme default to light always
   // TODO: Hook up the right theme functionality
   useEffect(() => {
     setColorScheme("light");
   }, []);
-  
+
   const [loaded] = useFonts({
     BricolageGrotesque_400Regular,
     BricolageGrotesque_500Medium,
@@ -95,22 +87,38 @@ export default function RootLayout() {
     GasoekOne_400Regular,
   });
 
+  // Decide the first screen only AFTER fonts are loaded and the navigator exists.
   useEffect(() => {
-    setIsMounted(true);
-  }, []);
+    if (!loaded || !rootNav?.key) return;
 
-  if (!loaded || !isMounted) return null;
+    let cancelled = false;
+    (async () => {
+      const target = await checkAuthStatus();
+      if (cancelled) return;
+      router.replace(target);
+      setRouted(true);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loaded, rootNav?.key]);
+
+  if (!loaded) return null;
 
   const activeVars = colorScheme === "dark" ? darkThemeVars : lightThemeVars;
 
   return (
     <GestureHandlerRootView>
       <ThemeProvider value={colorScheme === "dark" ? LIGHT_THEME : LIGHT_THEME}>
-   
         <View style={[activeVars, { flex: 1 }]}>
           <StatusBar style={colorScheme === "dark" ? "light" : "dark"} />
           <Stack screenOptions={{ headerShown: false }} />
           <PortalHost />
+          {/* White cover until the redirect is done, so no dashboard flash */}
+          {!routed && (
+            <View style={[StyleSheet.absoluteFill, { backgroundColor: "#ffffff" }]} />
+          )}
         </View>
       </ThemeProvider>
     </GestureHandlerRootView>

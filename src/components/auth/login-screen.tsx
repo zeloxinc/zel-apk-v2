@@ -16,7 +16,6 @@ import { Images } from "@/assets";
 import { Image } from "expo-image";
 import { supabase } from "@/lib/db/supabase";
 import { seedLocalDatabase } from "@/lib/sqlite/fetchAllData";
-import { db } from "@/lib/sqlite/db";      
 
 
 type Step = "email" | "pin";
@@ -59,20 +58,29 @@ export function LoginScreen() {
       });
   
       if (authError) {
-        throw new Error(authError.message);
+        throw new Error(
+          authError.message === "Invalid login credentials"
+            ? "Wrong email or PIN."
+            : authError.message
+        );
+      }
+      if (!data.session) throw new Error("Could not start a session. Please try again.");
+  
+      // 2. Sync Supabase -> SQLite. seedLocalDatabase throws on any failure and leaves
+      //    the old local data untouched, so show a clear message instead of routing on.
+      //    (The session is already saved: next app launch retries the sync automatically.)
+      let activeShopId: string | null;
+      try {
+        activeShopId = await seedLocalDatabase(data.session.user.id);
+      } catch (syncError) {
+        console.error("[login] seedLocalDatabase failed:", syncError);
+        throw new Error(
+          "Signed in, but we couldn't load your shop data. Check your connection and try again."
+        );
       }
   
-      if (data.session) {
-        // 2. Sync local SQLite database & retrieve active shop ID
-        const activeShopId = await seedLocalDatabase(data.session.user.id);
-  
-        // 3. Route dynamically based on shop association
-        if (activeShopId) {
-          router.replace("/");
-        } else {
-          router.replace("/(auth)/choose-path");
-        }
-      }
+      // 3. Route by shop membership
+      router.replace(activeShopId ? "/" : "/(auth)/choose-path");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong.");
     } finally {

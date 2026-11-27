@@ -1,266 +1,375 @@
-// import * as SQLite from "expo-sqlite";
-// import { supabase } from "@/lib/db/supabase";
-// import { getDatabase } from "@/lib/sqlite/db";
+import * as SQLite from "expo-sqlite";
+import { supabase } from "@/lib/db/supabase";
+import { getDatabase, wipeAllTables } from "@/lib/sqlite/db";
 
-// const RECEIPT_BATCH_SIZE = 200;
+type Row = Record<string, any>;
 
-// export async function seedLocalDatabase(
-//   userId: string,
-//   initialShopId: string | null = null,
-//   dbInstance?: SQLite.SQLiteDatabase
-// ): Promise<string | null> {
-//   const db = dbInstance ?? (await getDatabase());
+const PAGE_SIZE = 1000; // PostgREST returns at most 1000 rows per request
 
-//   // 1. Clear local tables before seeding (Using normalized tables)
-//   await db.execAsync(`
-//     DELETE FROM shops;
-//     DELETE FROM staff_profiles;
-//     DELETE FROM staff;
-//     DELETE FROM product_types;
-//     DELETE FROM product_variants;
-//     DELETE FROM sale_receipts;
-//     DELETE FROM sale_items;
-//     DELETE FROM deletions_outbox;
-//   `);
+const toInt = (v: unknown) => (v === false ? 0 : 1);
 
-//   // 2. Fetch staff profile & staff mapping from Supabase
-//   const { data: profileData, error: profileError } = await supabase
-//     .from("staff_profiles")
-//     .select(`
-//       profile_user_id,
-//       profile_full_name,
-//       staff (
-//         staff_id,
-//         staff_shop_id,
-//         staff_is_active,
-//         staff_roles (
-//           role_name
-//         )
-//       )
-//     `)
-//     .eq("profile_user_id", userId);
+/* =====================================================================
+ * Supabase helpers. Every one of them THROWS on error, so a failed fetch
+ * can never look like "this shop has no data".
+ * ===================================================================== */
 
-//   let resolvedShopId: string | null = initialShopId;
+async function fetchAllRows(
+  table: string,
+  filterColumn: string,
+  filterValue: string,
+  orderColumn: string
+): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from(table)
+      .select("*")
+      .eq(filterColumn, filterValue)
+      .order(orderColumn, { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
 
-//   if (!profileError && profileData && profileData.length > 0) {
-//     const profile = profileData[0];
+    if (error) throw new Error(`Failed to fetch ${table}: ${error.message}`);
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+  return rows;
+}
 
-//     // Insert into staff_profiles locally
-//     await db.runAsync(
-//       `INSERT INTO staff_profiles (profile_user_id, profile_full_name)
-//        VALUES (?, ?)
-//        ON CONFLICT(profile_user_id) DO UPDATE SET profile_full_name = excluded.profile_full_name;`,
-//       profile.profile_user_id,
-//       profile.profile_full_name
-//     );
+// sale_items has no shop column, so filter through its receipt (inner join).
+async function fetchSaleItems(shopId: string): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("sale_items")
+      .select("*, sale_receipts!inner(receipt_shop_id)")
+      .eq("sale_receipts.receipt_shop_id", shopId)
+      .order("sale_item_id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
 
-//     const rawStaff = profile.staff;
-//     const staffList: any[] = Array.isArray(rawStaff)
-//       ? rawStaff.filter(Boolean)
-//       : rawStaff
-//       ? [rawStaff]
-//       : [];
+    if (error) throw new Error(`Failed to fetch sale_items: ${error.message}`);
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+  return rows;
+}
 
-//     const activeStaff = initialShopId
-//       ? staffList.find((s: any) => s?.staff_shop_id === initialShopId) ?? staffList[0]
-//       : staffList[0];
+// Returns the user's profile; creates it from auth metadata if it is missing.
+async function ensureProfile(userId: string): Promise<Row> {
+  const { data: existing, error } = await supabase
+    .from("staff_profiles")
+    .select("*")
+    .eq("profile_user_id", userId)
+    .maybeSingle();
 
-//     resolvedShopId = initialShopId ?? activeStaff?.staff_shop_id ?? null;
+  if (error) throw new Error(`Failed to fetch profile: ${error.message}`);
+  if (existing) return existing;
 
-//     if (activeStaff) {
-//       const rawRoles = activeStaff.staff_roles;
-//       const resolvedRole: string = Array.isArray(rawRoles)
-//         ? rawRoles[0]?.role_name
-//         : (rawRoles as any)?.role_name ?? "Cashier";
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  const meta = session?.user?.user_metadata ?? {};
 
-//       // Insert into local staff table
-//       await db.runAsync(
-//         `INSERT INTO staff (staff_id, staff_shop_id, staff_user_id, staff_role, staff_is_active)
-//          VALUES (?, ?, ?, ?, ?)
-//          ON CONFLICT(staff_id) DO UPDATE SET
-//            staff_shop_id = excluded.staff_shop_id,
-//            staff_user_id = excluded.staff_user_id,
-//            staff_role = excluded.staff_role,
-//            staff_is_active = excluded.staff_is_active;`,
-//         activeStaff.staff_id,
-//         resolvedShopId,
-//         profile.profile_user_id,
-//         resolvedRole,
-//         activeStaff.staff_is_active ?? true
-//       );
-//     }
-//   }
+  const { data: created, error: upsertError } = await supabase
+    .from("staff_profiles")
+    .upsert({
+      profile_user_id: userId,
+      profile_full_name: meta.full_name ?? session?.user?.email ?? "Unnamed",
+      profile_phone_number: meta.phone_number ?? null,
+    })
+    .select("*")
+    .single();
 
-//   // If no shop is attached to this profile, stop here and return null
-//   if (!resolvedShopId) {
-//     return null;
-//   }
+  if (upsertError || !created) {
+    throw new Error(`Failed to create profile: ${upsertError?.message ?? "unknown error"}`);
+  }
+  return created;
+}
 
-//   // 3. Fetch shop details
-//   const { data: shopData, error: shopError } = await supabase
-//     .from("shops")
-//     .select("*")
-//     .eq("shop_id", resolvedShopId)
-//     .single();
+/* =====================================================================
+ * SQLite helpers
+ * ===================================================================== */
 
-//   if (!shopError && shopData) {
-//     await db.runAsync(
-//       `INSERT INTO shops (shop_id, shop_name) VALUES (?, ?)
-//        ON CONFLICT(shop_id) DO UPDATE SET shop_name = excluded.shop_name;`,
-//       shopData.shop_id,
-//       shopData.shop_name
-//     );
-//   }
+async function getSetting(db: SQLite.SQLiteDatabase, key: string): Promise<string | null> {
+  const row = await db.getFirstAsync<{ value: string | null }>(
+    "SELECT value FROM settings WHERE key = ? LIMIT 1",
+    [key]
+  );
+  return row?.value?.trim() || null;
+}
 
-//   // 4. Fetch product types (Corrected table & columns)
-//   const { data: productTypesData, error: prodError } = await supabase
-//     .from("product_types")
-//     .select("*")
-//     .eq("product_type_shop_id", resolvedShopId);
+async function setSetting(db: SQLite.SQLiteDatabase, key: string, value: string) {
+  await db.runAsync("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", [key, value]);
+}
 
-//   if (!prodError && productTypesData && productTypesData.length > 0) {
-//     await db.withTransactionAsync(async () => {
-//       for (const pt of productTypesData) {
-//         await db.runAsync(
-//           `INSERT INTO product_types (product_type_id, product_type_shop_id, product_type_name, product_type_is_active, synced) 
-//            VALUES (?, ?, ?, 1, 1)
-//            ON CONFLICT(product_type_id) DO UPDATE SET
-//              product_type_shop_id = excluded.product_type_shop_id,
-//              product_type_name = excluded.product_type_name,
-//              product_type_is_active = 1,
-//              synced = 1;`,
-//           pt.product_type_id,
-//           pt.product_type_shop_id,
-//           pt.product_type_name
-//         );
-//       }
-//     });
-//   }
+// PRAGMA foreign_keys is a no-op inside a transaction, so toggle it outside.
+// We insert in FK-safe order anyway; this only tolerates rows that point at
+// staff/profiles the current user is not allowed to read (cashier case).
+async function withForeignKeysOff(db: SQLite.SQLiteDatabase, fn: () => Promise<void>) {
+  await db.execAsync("PRAGMA foreign_keys = OFF;");
+  try {
+    await fn();
+  } finally {
+    await db.execAsync("PRAGMA foreign_keys = ON;");
+  }
+}
 
-//   // 5. Fetch product variants (Corrected table target)
-//   const { data: variantData, error: variantError } = await supabase
-//     .from("product_variants")
-//     .select("*")
-//     .eq("variant_shop_id", resolvedShopId);
+async function deleteMissing(
+  db: SQLite.SQLiteDatabase,
+  table: string,
+  shopColumn: string,
+  idColumn: string,
+  shopId: string,
+  keepIds: string[]
+) {
+  if (keepIds.length === 0) {
+    await db.runAsync(`DELETE FROM ${table} WHERE ${shopColumn} = ?`, [shopId]);
+    return;
+  }
+  const marks = keepIds.map(() => "?").join(",");
+  await db.runAsync(
+    `DELETE FROM ${table} WHERE ${shopColumn} = ? AND ${idColumn} NOT IN (${marks})`,
+    [shopId, ...keepIds]
+  );
+}
 
-//   if (!variantError && variantData && variantData.length > 0) {
-//     await db.withTransactionAsync(async () => {
-//       for (const item of variantData) {
-//         await db.runAsync(
-//           `INSERT INTO product_variants (
-//              variant_id, variant_product_type_id, variant_shop_id, variant_name, 
-//              variant_sku, variant_buying_price, variant_selling_price, 
-//              variant_current_stock, variant_unit_measure, variant_is_active, synced
-//            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
-//            ON CONFLICT(variant_id) DO UPDATE SET
-//              variant_product_type_id = excluded.variant_product_type_id,
-//              variant_shop_id = excluded.variant_shop_id,
-//              variant_name = excluded.variant_name,
-//              variant_sku = excluded.variant_sku,
-//              variant_buying_price = excluded.variant_buying_price,
-//              variant_selling_price = excluded.variant_selling_price,
-//              variant_current_stock = excluded.variant_current_stock,
-//              variant_unit_measure = excluded.variant_unit_measure,
-//              variant_is_active = 1,
-//              synced = 1;`,
-//           item.variant_id,
-//           item.variant_product_type_id,
-//           item.variant_shop_id,
-//           item.variant_name,
-//           item.variant_sku || "",
-//           Number(item.variant_buying_price || 0),
-//           Number(item.variant_selling_price || 0),
-//           Number(item.variant_current_stock || 0),
-//           item.variant_unit_measure || "Kgs"
-//         );
-//       }
-//     });
-//   }
+/* =====================================================================
+ * Writers (all upserts)
+ * Rows with synced = 0 are local edits that have not been pushed yet, so
+ * the DO UPDATE ... WHERE synced <> 0 guard never overwrites them.
+ * ===================================================================== */
 
-//   // 6. Fetch sale receipts & sale items
-//   const { data: receiptsData, error: recError } = await supabase
-//     .from("sale_receipts")
-//     .select("*")
-//     .eq("receipt_shop_id", resolvedShopId);
+async function writeProfiles(db: SQLite.SQLiteDatabase, profiles: Row[]) {
+  for (const p of profiles) {
+    await db.runAsync(
+      `INSERT INTO staff_profiles (profile_user_id, profile_full_name, profile_phone_number)
+       VALUES (?, ?, ?)
+       ON CONFLICT(profile_user_id) DO UPDATE SET
+         profile_full_name = excluded.profile_full_name,
+         profile_phone_number = excluded.profile_phone_number;`,
+      [p.profile_user_id, p.profile_full_name ?? "", p.profile_phone_number ?? null]
+    );
+  }
+}
 
-//   if (!recError && receiptsData && receiptsData.length > 0) {
-//     await db.withTransactionAsync(async () => {
-//       for (const r of receiptsData) {
-//         await db.runAsync(
-//           `INSERT INTO sale_receipts (
-//              receipt_id, receipt_shop_id, receipt_staff_id, 
-//              receipt_total_amount, receipt_payment_method_id, receipt_created_at, synced
-//            ) VALUES (?, ?, ?, ?, ?, ?, 1)
-//            ON CONFLICT(receipt_id) DO UPDATE SET
-//              receipt_shop_id = excluded.receipt_shop_id,
-//              receipt_staff_id = excluded.receipt_staff_id,
-//              receipt_total_amount = excluded.receipt_total_amount,
-//              receipt_payment_method_id = excluded.receipt_payment_method_id,
-//              receipt_created_at = excluded.receipt_created_at,
-//              synced = 1;`,
-//           r.receipt_id,
-//           r.receipt_shop_id,
-//           r.receipt_staff_id,
-//           Number(r.receipt_total_amount || 0),
-//           Number(r.receipt_payment_method_id || 1),
-//           r.receipt_created_at
-//         );
-//       }
-//     });
+async function writeShop(db: SQLite.SQLiteDatabase, s: Row) {
+  await db.runAsync(
+    `INSERT INTO shops (
+       shop_id, shop_name, shop_business_email, shop_phone_number,
+       shop_location_street, shop_location_city, shop_location_county,
+       shop_location_country, shop_logo_url, shop_tax_pin, shop_created_at, shop_is_active
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(shop_id) DO UPDATE SET
+       shop_name = excluded.shop_name,
+       shop_business_email = excluded.shop_business_email,
+       shop_phone_number = excluded.shop_phone_number,
+       shop_location_street = excluded.shop_location_street,
+       shop_location_city = excluded.shop_location_city,
+       shop_location_county = excluded.shop_location_county,
+       shop_location_country = excluded.shop_location_country,
+       shop_logo_url = excluded.shop_logo_url,
+       shop_tax_pin = excluded.shop_tax_pin,
+       shop_is_active = excluded.shop_is_active;`,
+    [
+      s.shop_id,
+      s.shop_name,
+      s.shop_business_email ?? null,
+      s.shop_phone_number ?? null,
+      s.shop_location_street ?? null,
+      s.shop_location_city ?? null,
+      s.shop_location_county ?? null,
+      s.shop_location_country ?? "Kenya",
+      s.shop_logo_url ?? null,
+      s.shop_tax_pin ?? null,
+      s.shop_created_at ?? new Date().toISOString(),
+      toInt(s.shop_is_active),
+    ]
+  );
+}
 
-//     const receiptIds = receiptsData.map((r) => r.receipt_id);
+async function writeStaff(db: SQLite.SQLiteDatabase, shopId: string, rows: Row[]) {
+  for (const s of rows) {
+    await db.runAsync(
+      `INSERT INTO staff (staff_id, staff_shop_id, staff_user_id, staff_role_id, staff_is_active, staff_created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(staff_id) DO UPDATE SET
+         staff_shop_id = excluded.staff_shop_id,
+         staff_user_id = excluded.staff_user_id,
+         staff_role_id = excluded.staff_role_id,
+         staff_is_active = excluded.staff_is_active;`,
+      [
+        s.staff_id,
+        s.staff_shop_id,
+        s.staff_user_id,
+        Number(s.staff_role_id ?? 3),
+        toInt(s.staff_is_active),
+        s.staff_created_at ?? new Date().toISOString(),
+      ]
+    );
+  }
+  await deleteMissing(db, "staff", "staff_shop_id", "staff_id", shopId, rows.map((r) => r.staff_id));
+}
 
-//     if (receiptIds.length > 0) {
-//       const allItems: any[] = [];
+async function writeCategories(db: SQLite.SQLiteDatabase, shopId: string, rows: Row[]) {
+  // Parents first, so self-referencing category_parent_id is always satisfied.
+  const byId = new Map(rows.map((r) => [r.category_id, r]));
+  const ordered: Row[] = [];
+  const seen = new Set<string>();
+  const visit = (r: Row) => {
+    if (seen.has(r.category_id)) return;
+    seen.add(r.category_id);
+    const parent = r.category_parent_id ? byId.get(r.category_parent_id) : undefined;
+    if (parent) visit(parent);
+    ordered.push(r);
+  };
+  rows.forEach(visit);
 
-//       for (let i = 0; i < receiptIds.length; i += RECEIPT_BATCH_SIZE) {
-//         const batch = receiptIds.slice(i, i + RECEIPT_BATCH_SIZE);
+  for (const c of ordered) {
+    await db.runAsync(
+      `INSERT INTO categories (category_id, category_shop_id, category_name, category_description, category_parent_id)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(category_id) DO UPDATE SET
+         category_shop_id = excluded.category_shop_id,
+         category_name = excluded.category_name,
+         category_description = excluded.category_description,
+         category_parent_id = excluded.category_parent_id;`,
+      [c.category_id, c.category_shop_id, c.category_name, c.category_description ?? null, c.category_parent_id ?? null]
+    );
+  }
+  await deleteMissing(db, "categories", "category_shop_id", "category_id", shopId, rows.map((r) => r.category_id));
+}
 
-//         const { data: batchItems, error: batchError } = await supabase
-//           .from("sale_items")
-//           .select("*")
-//           .in("sale_item_receipt_id", batch);
+async function writeProductTypes(db: SQLite.SQLiteDatabase, rows: Row[]) {
+  for (const pt of rows) {
+    await db.runAsync(
+      `INSERT INTO product_types (
+         product_type_id, product_type_shop_id, product_type_category_id,
+         product_type_name, product_type_brand, product_type_image_url,
+         product_type_is_active, product_type_created_at, synced
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+       ON CONFLICT(product_type_id) DO UPDATE SET
+         product_type_shop_id = excluded.product_type_shop_id,
+         product_type_category_id = excluded.product_type_category_id,
+         product_type_name = excluded.product_type_name,
+         product_type_brand = excluded.product_type_brand,
+         product_type_image_url = excluded.product_type_image_url,
+         product_type_is_active = excluded.product_type_is_active,
+         synced = 1
+       WHERE product_types.synced <> 0;`,
+      [
+        pt.product_type_id,
+        pt.product_type_shop_id,
+        pt.product_type_category_id ?? null,
+        pt.product_type_name,
+        pt.product_type_brand ?? null,
+        pt.product_type_image_url ?? null,
+        toInt(pt.product_type_is_active),
+        pt.product_type_created_at ?? new Date().toISOString(),
+      ]
+    );
+  }
+}
 
-//         if (batchError) {
-//           console.error(
-//             `[seedLocalDatabase] Failed to fetch sale_items batch ${i}–${i + RECEIPT_BATCH_SIZE}:`,
-//             batchError
-//           );
-//           continue;
-//         }
+async function writeVariants(db: SQLite.SQLiteDatabase, rows: Row[]) {
+  for (const v of rows) {
+    await db.runAsync(
+      `INSERT INTO product_variants (
+         variant_id, variant_product_type_id, variant_shop_id, variant_sku,
+         variant_name, variant_unit_measure, variant_buying_price,
+         variant_selling_price, variant_current_stock, variant_min_stock_level,
+         variant_is_active, synced
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+       ON CONFLICT(variant_id) DO UPDATE SET
+         variant_product_type_id = excluded.variant_product_type_id,
+         variant_shop_id = excluded.variant_shop_id,
+         variant_sku = excluded.variant_sku,
+         variant_name = excluded.variant_name,
+         variant_unit_measure = excluded.variant_unit_measure,
+         variant_buying_price = excluded.variant_buying_price,
+         variant_selling_price = excluded.variant_selling_price,
+         variant_current_stock = excluded.variant_current_stock,
+         variant_min_stock_level = excluded.variant_min_stock_level,
+         variant_is_active = excluded.variant_is_active,
+         synced = 1
+       WHERE product_variants.synced <> 0;`,
+      [
+        v.variant_id,
+        v.variant_product_type_id,
+        v.variant_shop_id,
+        v.variant_sku ?? "",
+        v.variant_name ?? "",
+        v.variant_unit_measure ?? "Per Piece",
+        Number(v.variant_buying_price || 0),
+        Number(v.variant_selling_price || 0),
+        Number(v.variant_current_stock || 0),
+        Number(v.variant_min_stock_level ?? 5),
+        toInt(v.variant_is_active),
+      ]
+    );
+  }
+}
 
-//         if (batchItems) allItems.push(...batchItems);
-//       }
+async function writeReceipts(db: SQLite.SQLiteDatabase, rows: Row[]) {
+  for (const r of rows) {
+    await db.runAsync(
+      `INSERT INTO sale_receipts (
+         receipt_id, receipt_shop_id, receipt_staff_id,
+         receipt_total_amount, receipt_payment_method_id, receipt_created_at, synced
+       ) VALUES (?, ?, ?, ?, ?, ?, 1)
+       ON CONFLICT(receipt_id) DO UPDATE SET
+         receipt_shop_id = excluded.receipt_shop_id,
+         receipt_staff_id = excluded.receipt_staff_id,
+         receipt_total_amount = excluded.receipt_total_amount,
+         receipt_payment_method_id = excluded.receipt_payment_method_id,
+         receipt_created_at = excluded.receipt_created_at,
+         synced = 1
+       WHERE sale_receipts.synced <> 0;`,
+      [
+        r.receipt_id,
+        r.receipt_shop_id,
+        r.receipt_staff_id ?? null,
+        Number(r.receipt_total_amount || 0),
+        Number(r.receipt_payment_method_id || 1),
+        r.receipt_created_at,
+      ]
+    );
+  }
+}
 
-//       if (allItems.length > 0) {
-//         await db.withTransactionAsync(async () => {
-//           for (const i of allItems) {
-//             await db.runAsync(
-//               `INSERT INTO sale_items (
-//                  sale_item_id, sale_item_receipt_id, sale_item_variant_id, 
-//                  sale_item_quantity, sale_item_unit_price
-//                ) VALUES (?, ?, ?, ?, ?)
-//                ON CONFLICT(sale_item_id) DO UPDATE SET
-//                  sale_item_receipt_id = excluded.sale_item_receipt_id,
-//                  sale_item_variant_id = excluded.sale_item_variant_id,
-//                  sale_item_quantity = excluded.sale_item_quantity,
-//                  sale_item_unit_price = excluded.sale_item_unit_price;`,
-//               i.sale_item_id,
-//               i.sale_item_receipt_id,
-//               i.sale_item_variant_id,
-//               Number(i.sale_item_quantity || 0),
-//               Number(i.sale_item_unit_price || 0)
-//             );
-//           }
-//         });
-//       }
-//     }
-//   }
+async function writeSaleItems(db: SQLite.SQLiteDatabase, rows: Row[]) {
+  for (const i of rows) {
+    await db.runAsync(
+      `INSERT INTO sale_items (
+         sale_item_id, sale_item_receipt_id, sale_item_variant_id,
+         sale_item_quantity, sale_item_unit_price
+       ) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(sale_item_id) DO UPDATE SET
+         sale_item_receipt_id = excluded.sale_item_receipt_id,
+         sale_item_variant_id = excluded.sale_item_variant_id,
+         sale_item_quantity = excluded.sale_item_quantity,
+         sale_item_unit_price = excluded.sale_item_unit_price;`,
+      [
+        i.sale_item_id,
+        i.sale_item_receipt_id,
+        i.sale_item_variant_id ?? null,
+        Number(i.sale_item_quantity || 0),
+        Number(i.sale_item_unit_price || 0),
+      ]
+    );
+  }
+}
 
-//   return resolvedShopId;
-// }
-
-
+/* =====================================================================
+ * Public API
+ *
+ * Phase 1: fetch everything from Supabase (nothing local is touched).
+ * Phase 2: write everything to SQLite in ONE transaction.
+ * If phase 1 fails, the old local data is still intact and the error is thrown.
+ *
+ * Returns the active shop id, or null if the user belongs to no shop.
+ * Throws if anything fails, so callers must try/catch.
+ * ===================================================================== */
 
 export async function seedLocalDatabase(
   userId: string,
@@ -269,325 +378,122 @@ export async function seedLocalDatabase(
 ): Promise<string | null> {
   const db = dbInstance ?? (await getDatabase());
 
-  // 1. Clear local tables in FK-safe order (children before parents)
-  await db.execAsync(`
-    DELETE FROM sale_items;
-    DELETE FROM sale_receipts;
-    DELETE FROM product_variants;
-    DELETE FROM product_types;
-    DELETE FROM categories;
-    DELETE FROM staff;
-    DELETE FROM shops;
-    DELETE FROM staff_profiles;
-    DELETE FROM deletions_outbox;
-  `);
+  /* ---------------- Phase 1: fetch ---------------- */
 
-  // 2. Fetch staff profile & active staff memberships from Supabase
-  const { data: profileData, error: profileError } = await supabase
-    .from("staff_profiles")
-    .select(`
-      profile_user_id,
-      profile_full_name,
-      profile_phone_number,
-      staff (
-        staff_id,
-        staff_shop_id,
-        staff_role_id,
-        staff_is_active,
-        staff_created_at
-      )
-    `)
-    .eq("profile_user_id", userId)
-    .single();
+  const profile = await ensureProfile(userId);
 
-  let resolvedShopId: string | null = initialShopId;
+  const { data: memberships, error: membershipError } = await supabase
+    .from("staff")
+    .select("*")
+    .eq("staff_user_id", userId);
+  if (membershipError) {
+    throw new Error(`Failed to fetch staff memberships: ${membershipError.message}`);
+  }
+  const active = (memberships ?? []).filter((s) => s.staff_is_active !== false);
 
-  if (!profileError && profileData) {
-    await db.runAsync(
-      `INSERT INTO staff_profiles (profile_user_id, profile_full_name, profile_phone_number)
-       VALUES (?, ?, ?)
-       ON CONFLICT(profile_user_id) DO UPDATE SET
-         profile_full_name = excluded.profile_full_name,
-         profile_phone_number = excluded.profile_phone_number;`,
-      profileData.profile_user_id,
-      profileData.profile_full_name,
-      profileData.profile_phone_number ?? null
-    );
+  const previousUser = await getSetting(db, "current_user_id");
+  const previousShop = await getSetting(db, "active_shop_id");
+  const userChanged = !!previousUser && previousUser !== userId;
 
-    const rawStaff = profileData.staff;
-    const staffList: any[] = Array.isArray(rawStaff)
-      ? rawStaff.filter(Boolean)
-      : rawStaff
-      ? [rawStaff]
-      : [];
-
-    const activeStaff = initialShopId
-      ? staffList.find((s: any) => s?.staff_shop_id === initialShopId && s?.staff_is_active !== false) ??
-        staffList.find((s: any) => s?.staff_is_active !== false) ??
-        staffList[0]
-      : staffList.find((s: any) => s?.staff_is_active !== false) ?? staffList[0];
-
-    resolvedShopId = initialShopId ?? activeStaff?.staff_shop_id ?? null;
-
-    if (activeStaff && resolvedShopId) {
-      await db.runAsync(
-        `INSERT INTO staff (staff_id, staff_shop_id, staff_user_id, staff_role_id, staff_is_active, staff_created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(staff_id) DO UPDATE SET
-           staff_shop_id = excluded.staff_shop_id,
-           staff_user_id = excluded.staff_user_id,
-           staff_role_id = excluded.staff_role_id,
-           staff_is_active = excluded.staff_is_active;`,
-        activeStaff.staff_id,
-        resolvedShopId,
-        profileData.profile_user_id,
-        Number(activeStaff.staff_role_id ?? 3),
-        activeStaff.staff_is_active === false ? 0 : 1,
-        activeStaff.staff_created_at ?? new Date().toISOString()
-      );
-    }
+  let mine: Row | undefined;
+  if (initialShopId) {
+    mine = active.find((s) => s.staff_shop_id === initialShopId);
+    if (!mine) throw new Error("Your membership for this shop was not found.");
+  } else {
+    mine = (previousShop ? active.find((s) => s.staff_shop_id === previousShop) : undefined) ?? active[0];
   }
 
-  // Persist current user & active shop in local settings
-  await db.runAsync(
-    `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);`,
-    "current_user_id",
-    userId
-  );
-
-  if (resolvedShopId) {
-    await db.runAsync(
-      `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);`,
-      "active_shop_id",
-      resolvedShopId
+  // User belongs to no shop: keep profile + user id only.
+  if (!mine) {
+    await withForeignKeysOff(db, () =>
+      db.withTransactionAsync(async () => {
+        if (userChanged) await wipeAllTables(db);
+        await writeProfiles(db, [profile]);
+        await setSetting(db, "current_user_id", userId);
+        await db.runAsync("DELETE FROM settings WHERE key = 'active_shop_id'");
+      })
     );
-  } else {
     return null;
   }
 
-  // 3. Fetch & save shop details
-  const { data: shopData, error: shopError } = await supabase
-    .from("shops")
-    .select("*")
-    .eq("shop_id", resolvedShopId)
-    .single();
+  const myStaff: Row = mine;
+  const shopId = myStaff.staff_shop_id as string;
 
-  if (!shopError && shopData) {
-    await db.runAsync(
-      `INSERT INTO shops (
-         shop_id, shop_name, shop_business_email, shop_phone_number,
-         shop_location_street, shop_location_city, shop_location_county,
-         shop_location_country, shop_logo_url, shop_tax_pin, shop_created_at, shop_is_active
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(shop_id) DO UPDATE SET
-         shop_name = excluded.shop_name,
-         shop_business_email = excluded.shop_business_email,
-         shop_phone_number = excluded.shop_phone_number,
-         shop_location_street = excluded.shop_location_street,
-         shop_location_city = excluded.shop_location_city,
-         shop_location_county = excluded.shop_location_county,
-         shop_location_country = excluded.shop_location_country,
-         shop_logo_url = excluded.shop_logo_url,
-         shop_tax_pin = excluded.shop_tax_pin,
-         shop_is_active = excluded.shop_is_active;`,
-      shopData.shop_id,
-      shopData.shop_name,
-      shopData.shop_business_email ?? null,
-      shopData.shop_phone_number ?? null,
-      shopData.shop_location_street ?? null,
-      shopData.shop_location_city ?? null,
-      shopData.shop_location_county ?? null,
-      shopData.shop_location_country ?? "Kenya",
-      shopData.shop_logo_url ?? null,
-      shopData.shop_tax_pin ?? null,
-      shopData.shop_created_at ?? new Date().toISOString(),
-      shopData.shop_is_active === false ? 0 : 1
-    );
+  const [shopRes, categories, productTypes, variants, receipts, saleItems, shopStaff] =
+    await Promise.all([
+      supabase.from("shops").select("*").eq("shop_id", shopId).single(),
+      fetchAllRows("categories", "category_shop_id", shopId, "category_id"),
+      fetchAllRows("product_types", "product_type_shop_id", shopId, "product_type_id"),
+      fetchAllRows("product_variants", "variant_shop_id", shopId, "variant_id"),
+      fetchAllRows("sale_receipts", "receipt_shop_id", shopId, "receipt_id"),
+      fetchSaleItems(shopId),
+      fetchAllRows("staff", "staff_shop_id", shopId, "staff_id"),
+    ]);
+
+  if (shopRes.error || !shopRes.data) {
+    throw new Error(`Failed to fetch shop: ${shopRes.error?.message ?? "not found"}`);
   }
+  const shopRow: Row = shopRes.data;
 
-  // 4. Fetch & save categories
-  const { data: categoriesData, error: catError } = await supabase
-    .from("categories")
+  // RLS may only expose the user's own staff row (cashier). Always include it.
+  if (!shopStaff.some((s) => s.staff_id === myStaff.staff_id)) shopStaff.push(myStaff);
+
+  // Profiles of everybody we can see in this shop (own profile always included).
+  const profilesById = new Map<string, Row>([[profile.profile_user_id, profile]]);
+  const staffUserIds = Array.from(new Set(shopStaff.map((s) => s.staff_user_id as string)));
+  const { data: otherProfiles, error: profilesError } = await supabase
+    .from("staff_profiles")
     .select("*")
-    .eq("category_shop_id", resolvedShopId);
+    .in("profile_user_id", staffUserIds);
+  if (profilesError) throw new Error(`Failed to fetch staff profiles: ${profilesError.message}`);
+  for (const p of otherProfiles ?? []) profilesById.set(p.profile_user_id, p);
 
-  if (!catError && categoriesData && categoriesData.length > 0) {
-    await db.withTransactionAsync(async () => {
-      for (const cat of categoriesData) {
-        await db.runAsync(
-          `INSERT INTO categories (
-             category_id, category_shop_id, category_name, category_description, category_parent_id
-           ) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(category_id) DO UPDATE SET
-             category_shop_id = excluded.category_shop_id,
-             category_name = excluded.category_name,
-             category_description = excluded.category_description,
-             category_parent_id = excluded.category_parent_id;`,
-          cat.category_id,
-          cat.category_shop_id,
-          cat.category_name,
-          cat.category_description ?? null,
-          cat.category_parent_id ?? null
-        );
-      }
-    });
-  }
+  /* ---------------- Phase 2: write (single transaction) ---------------- */
 
-  // 5. Fetch & save product types
-  const { data: productTypesData, error: prodError } = await supabase
-    .from("product_types")
-    .select("*")
-    .eq("product_type_shop_id", resolvedShopId);
+  await withForeignKeysOff(db, () =>
+    db.withTransactionAsync(async () => {
+      if (userChanged) await wipeAllTables(db);
 
-  if (!prodError && productTypesData && productTypesData.length > 0) {
-    await db.withTransactionAsync(async () => {
-      for (const pt of productTypesData) {
-        await db.runAsync(
-          `INSERT INTO product_types (
-             product_type_id, product_type_shop_id, product_type_category_id,
-             product_type_name, product_type_brand, product_type_image_url,
-             product_type_is_active, product_type_created_at, synced
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-           ON CONFLICT(product_type_id) DO UPDATE SET
-             product_type_shop_id = excluded.product_type_shop_id,
-             product_type_category_id = excluded.product_type_category_id,
-             product_type_name = excluded.product_type_name,
-             product_type_brand = excluded.product_type_brand,
-             product_type_image_url = excluded.product_type_image_url,
-             product_type_is_active = excluded.product_type_is_active,
-             synced = 1;`,
-          pt.product_type_id,
-          pt.product_type_shop_id,
-          pt.product_type_category_id ?? null,
-          pt.product_type_name,
-          pt.product_type_brand ?? null,
-          pt.product_type_image_url ?? null,
-          pt.product_type_is_active === false ? 0 : 1,
-          pt.product_type_created_at ?? new Date().toISOString()
-        );
-      }
-    });
-  }
+      // Mark this shop's already-synced rows as stale (2). Anything the server
+      // still has is revived to 1 by the upserts; whatever stays 2 was deleted
+      // on the server and is removed below. Rows with synced = 0 are never touched.
+      await db.runAsync(
+        "UPDATE product_types SET synced = 2 WHERE synced = 1 AND product_type_shop_id = ?",
+        [shopId]
+      );
+      await db.runAsync(
+        "UPDATE product_variants SET synced = 2 WHERE synced = 1 AND variant_shop_id = ?",
+        [shopId]
+      );
+      await db.runAsync(
+        "UPDATE sale_receipts SET synced = 2 WHERE synced = 1 AND receipt_shop_id = ?",
+        [shopId]
+      );
 
-  // 6. Fetch & save product variants
-  const { data: variantData, error: variantError } = await supabase
-    .from("product_variants")
-    .select("*")
-    .eq("variant_shop_id", resolvedShopId);
+      // Parents before children.
+      await writeProfiles(db, Array.from(profilesById.values()));
+      await writeShop(db, shopRow);
+      await writeStaff(db, shopId, shopStaff);
+      await writeCategories(db, shopId, categories);
+      await writeProductTypes(db, productTypes);
+      await writeVariants(db, variants);
+      await writeReceipts(db, receipts);
+      await writeSaleItems(db, saleItems);
 
-  if (!variantError && variantData && variantData.length > 0) {
-    await db.withTransactionAsync(async () => {
-      for (const item of variantData) {
-        await db.runAsync(
-          `INSERT INTO product_variants (
-             variant_id, variant_product_type_id, variant_shop_id, variant_sku,
-             variant_name, variant_unit_measure, variant_buying_price,
-             variant_selling_price, variant_current_stock, variant_min_stock_level,
-             variant_is_active, synced
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-           ON CONFLICT(variant_id) DO UPDATE SET
-             variant_product_type_id = excluded.variant_product_type_id,
-             variant_shop_id = excluded.variant_shop_id,
-             variant_sku = excluded.variant_sku,
-             variant_name = excluded.variant_name,
-             variant_unit_measure = excluded.variant_unit_measure,
-             variant_buying_price = excluded.variant_buying_price,
-             variant_selling_price = excluded.variant_selling_price,
-             variant_current_stock = excluded.variant_current_stock,
-             variant_min_stock_level = excluded.variant_min_stock_level,
-             variant_is_active = excluded.variant_is_active,
-             synced = 1;`,
-          item.variant_id,
-          item.variant_product_type_id,
-          item.variant_shop_id,
-          item.variant_sku ?? "",
-          item.variant_name ?? "",
-          item.variant_unit_measure ?? "Per Piece",
-          Number(item.variant_buying_price || 0),
-          Number(item.variant_selling_price || 0),
-          Number(item.variant_current_stock || 0),
-          Number(item.variant_min_stock_level ?? 5),
-          item.variant_is_active === false ? 0 : 1
-        );
-      }
-    });
-  }
+      // Remove rows the server no longer has.
+      await db.runAsync(
+        `DELETE FROM sale_items WHERE sale_item_receipt_id IN
+           (SELECT receipt_id FROM sale_receipts WHERE synced = 2 AND receipt_shop_id = ?)`,
+        [shopId]
+      );
+      await db.runAsync("DELETE FROM sale_receipts WHERE synced = 2 AND receipt_shop_id = ?", [shopId]);
+      await db.runAsync("DELETE FROM product_variants WHERE synced = 2 AND variant_shop_id = ?", [shopId]);
+      await db.runAsync("DELETE FROM product_types WHERE synced = 2 AND product_type_shop_id = ?", [shopId]);
 
-  // 7. Fetch & save sale receipts & sale items in batches
-  const { data: receiptsData, error: recError } = await supabase
-    .from("sale_receipts")
-    .select("*")
-    .eq("receipt_shop_id", resolvedShopId);
+      await setSetting(db, "current_user_id", userId);
+      await setSetting(db, "active_shop_id", shopId);
+    })
+  );
 
-  if (!recError && receiptsData && receiptsData.length > 0) {
-    await db.withTransactionAsync(async () => {
-      for (const r of receiptsData) {
-        await db.runAsync(
-          `INSERT INTO sale_receipts (
-             receipt_id, receipt_shop_id, receipt_staff_id,
-             receipt_total_amount, receipt_payment_method_id, receipt_created_at, synced
-           ) VALUES (?, ?, ?, ?, ?, ?, 1)
-           ON CONFLICT(receipt_id) DO UPDATE SET
-             receipt_shop_id = excluded.receipt_shop_id,
-             receipt_staff_id = excluded.receipt_staff_id,
-             receipt_total_amount = excluded.receipt_total_amount,
-             receipt_payment_method_id = excluded.receipt_payment_method_id,
-             receipt_created_at = excluded.receipt_created_at,
-             synced = 1;`,
-          r.receipt_id,
-          r.receipt_shop_id,
-          r.receipt_staff_id ?? null,
-          Number(r.receipt_total_amount || 0),
-          Number(r.receipt_payment_method_id || 1),
-          r.receipt_created_at
-        );
-      }
-    });
-
-    const receiptIds = receiptsData.map((r) => r.receipt_id);
-    const allItems: any[] = [];
-
-    for (let i = 0; i < receiptIds.length; i += RECEIPT_BATCH_SIZE) {
-      const batch = receiptIds.slice(i, i + RECEIPT_BATCH_SIZE);
-      const { data: batchItems, error: batchError } = await supabase
-        .from("sale_items")
-        .select("*")
-        .in("sale_item_receipt_id", batch);
-
-      if (batchError) {
-        console.error(
-          `[seedLocalDatabase] Failed to fetch sale_items batch ${i}–${i + RECEIPT_BATCH_SIZE}:`,
-          batchError
-        );
-        continue;
-      }
-
-      if (batchItems) allItems.push(...batchItems);
-    }
-
-    if (allItems.length > 0) {
-      await db.withTransactionAsync(async () => {
-        for (const item of allItems) {
-          await db.runAsync(
-            `INSERT INTO sale_items (
-               sale_item_id, sale_item_receipt_id, sale_item_variant_id,
-               sale_item_quantity, sale_item_unit_price
-             ) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(sale_item_id) DO UPDATE SET
-               sale_item_receipt_id = excluded.sale_item_receipt_id,
-               sale_item_variant_id = excluded.sale_item_variant_id,
-               sale_item_quantity = excluded.sale_item_quantity,
-               sale_item_unit_price = excluded.sale_item_unit_price;`,
-            item.sale_item_id,
-            item.sale_item_receipt_id,
-            item.sale_item_variant_id ?? null,
-            Number(item.sale_item_quantity || 0),
-            Number(item.sale_item_unit_price || 0)
-          );
-        }
-      });
-    }
-  }
-
-  return resolvedShopId;
+  return shopId;
 }

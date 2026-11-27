@@ -16,7 +16,8 @@ import Animated from "react-native-reanimated";
 import { Images } from "@/assets";
 import { Image } from "expo-image";
 import { supabase } from "@/lib/db/supabase";
-import { db } from "@/lib/sqlite/db";
+import { db, clearLocalData } from "@/lib/sqlite/db";
+import { validatePhone, formatKenyanPhone } from "@/lib/validatetion";
 
 type Step = "info" | "pin";
 
@@ -27,17 +28,6 @@ type FormErrors = {
   email?: string;
 };
 
-function validatePhone(value: string) {
-  if (value.length !== 9) {
-    return "Phone number must be exactly 9 digits.";
-  }
-
-  if (!/^[71]/.test(value)) {
-    return "Phone number must start with 7 or 1.";
-  }
-
-  return null;
-}
 
 export function SignUpScreen() {
   const router = useRouter();
@@ -92,7 +82,7 @@ export function SignUpScreen() {
     setError(null);
     setStep("pin");
   }
-
+  
   async function handleCreateAccount() {
     if (pin.length < 6) {
       setError("Enter all 6 PIN digits.");
@@ -109,7 +99,7 @@ export function SignUpScreen() {
   
     const cleanEmail = email.trim().toLowerCase();
     const fullName = `${firstName.trim()} ${lastName.trim()}`;
-    const formattedPhone = `+254${phone}`;
+    const formattedPhone = formatKenyanPhone(phone)!; // validated on the info step
   
     try {
       const { data: authData, error: authError } = await supabase.auth.signUp({
@@ -128,36 +118,41 @@ export function SignUpScreen() {
       const user = authData.user;
       if (!user) throw new Error("Account creation failed. Please try again.");
   
-      const { error: profileError } = await supabase
-        .from("staff_profiles")
-        .upsert({
-          profile_user_id: user.id, 
-          profile_full_name: fullName,
-          profile_phone_number: formattedPhone,
-          // updated_at: new Date().toISOString(),
-        });
-  
-      if (profileError) {
-        console.warn("Profile creation warning:", profileError.message);
+      // "Confirm email" is ON in Supabase: the account exists but there is no session yet.
+      // Stop here instead of walking the user into screens that need a session.
+      if (!authData.session) {
+        setError("Account created. Check your email to confirm it, then log in.");
+        return;
       }
   
-      await db.run(
-        `INSERT OR REPLACE INTO staff_profiles (
-          profile_user_id, 
-          profile_full_name,
-          profile_phone_number
-        ) VALUES (?, ?, ?)`,
-        [ user.id, fullName, formattedPhone ]
+      // A different person used this device before: drop their local data first.
+      const previous = await db.selectFirst<{ value: string | null }>(
+        `SELECT value FROM settings WHERE key = 'current_user_id' LIMIT 1`
       );
+      if (previous?.value && previous.value !== user.id) {
+        await clearLocalData();
+      }
   
-      await db.run(
-        `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?), (?, ?), (?, ?)`,
-        [
-          "current_user_id", user.id,
-          "user_email", cleanEmail,
-          "user_phone", formattedPhone
-        ] // todo: remember email and phone to clear when logout
-      );
+      // Local profile + settings in ONE transaction (all or nothing)
+      await db.transaction(async (instance) => {
+        await instance.runAsync(
+          `INSERT INTO staff_profiles (profile_user_id, profile_full_name, profile_phone_number)
+           VALUES (?, ?, ?)
+           ON CONFLICT(profile_user_id) DO UPDATE SET
+             profile_full_name = excluded.profile_full_name,
+             profile_phone_number = excluded.profile_phone_number;`,
+          [user.id, fullName, formattedPhone]
+        );
+  
+        await instance.runAsync(
+          `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?), (?, ?), (?, ?)`,
+          [
+            "current_user_id", user.id,
+            "user_email", cleanEmail,
+            "user_phone", formattedPhone,
+          ]
+        );
+      });
   
       router.replace("/choose-path");
     } catch (err) {
