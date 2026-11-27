@@ -47,6 +47,7 @@ export function CreateShopWizard() {
         }
   
         if (authError || !userId) {
+          // todo db.execAsync note defined in types
           await db.execAsync(`
             DELETE FROM sale_items;
             DELETE FROM sale_receipts;
