@@ -1,4 +1,3 @@
-
 import React, { useState, useEffect, useRef } from "react";
 import { View, Text, TouchableOpacity } from "react-native";
 import Animated, {
@@ -10,11 +9,13 @@ import { Check, ArrowRight } from "lucide-react-native";
 import { useRouter } from "expo-router";
 import type { DashboardStats, LowStockItem } from "@/lib/hooks/dashboard-data";
 
-// TODO: user to decide the max stock
-const MAX_STOCK = 5000;
+// A bar is full at this many units and empty at 0, so low items show a real, readable bar.
+// (The old scale was 5000 units, which made every low-stock bar 0% wide.)
+const LOW_STOCK_THRESHOLD = 5;
 
 function barWidth(n: number) {
-  return Math.min(Math.round((n / MAX_STOCK) * 100), 100);
+  const pct = Math.round((n / LOW_STOCK_THRESHOLD) * 100);
+  return Math.max(Math.min(pct, 100), 4); // never fully invisible
 }
 
 function stockMeta(n: number): { color: string; bg: string; label: string } {
@@ -100,7 +101,9 @@ interface Props {
 export function DashboardQuickStats({ stats, lowStock }: Props) {
   const router = useRouter();
   const hasLowStock = lowStock.length > 0;
-  const panels: Panel[] = hasLowStock ? ["stock", "good"] : ["good"];
+  // One panel that always tells the truth. (It used to rotate to "Everything is stocked up"
+  // every 4 seconds even while items were low.)
+  const panels: Panel[] = hasLowStock ? ["stock"] : ["good"];
   const [idx, setIdx] = useState(0);
 
   const safeIdx = idx % panels.length;
@@ -162,7 +165,7 @@ export function DashboardQuickStats({ stats, lowStock }: Props) {
           <View className="flex-row items-center gap-3">
             {hasLowStock && (
               <TouchableOpacity
-                onPress={() => router.push("/products/stock" as any)}
+                onPress={() => router.push("/products/low-stock" as any)}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 className="flex-row items-center gap-0.5"
               >

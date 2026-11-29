@@ -1,5 +1,3 @@
-
-
 import React, { useEffect } from "react";
 import { View, Text, TouchableOpacity } from "react-native";
 import Animated, {
@@ -48,13 +46,13 @@ export function DashboardLowStockSidebar({ items }: Props) {
           {items.length > 0 && (
             <AlertTriangle size={13} color="#d97706" strokeWidth={2.2} />
           )}
-          <Text className="font-sansBold text-[11px]tracking-wider uppercase text-neutral-400">
+          <Text className="font-sansBold text-[11px] tracking-wider uppercase text-neutral-400">
             Low Stock
           </Text>
         </View>
         {items.length > 0 && (
           <TouchableOpacity
-            onPress={() => router.push("/products/stock" as any)}
+            onPress={() => router.push("/products/low-stock" as any)}
             hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             className="flex-row items-center gap-0.5"
           >
