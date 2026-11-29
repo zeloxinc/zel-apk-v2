@@ -1,15 +1,16 @@
 import { View } from "react-native";
 import { MobilePageHeader } from "@/components/header";
 import { ProductsScreen } from "@/components/products/products-screen";
-import { shops } from "@/lib/db/mock-data";
+import { useCurrentStaff } from "@/lib/hooks/use-current-staff";
 
 export default function ProductsRoute() {
-  const shopId = shops[0]?.shop_id ?? "";
+  // The real shop of the signed-in staff member (this used to read mock-data)
+  const { staff, loading } = useCurrentStaff();
 
   return (
     <View className="flex-1">
       <MobilePageHeader title="Products" />
-      <ProductsScreen shopId={shopId} />
+      {!loading && staff.shopId ? <ProductsScreen shopId={staff.shopId} /> : null}
     </View>
   );
 }

@@ -1,80 +1,68 @@
-import { executeTwoWaySync } from "../sqlite/sync"; 
-import { supabase } from "@/lib/db/supabase"; 
-
-interface DBWrapper {
-  selectAll<T>(query: string, params?: unknown[]): Promise<T[]>;
-  selectFirst<T>(query: string, params?: unknown[]): Promise<T | null>;
-  run(query: string, params?: unknown[]): Promise<any>;
-}
+import { supabase } from "@/lib/db/supabase";
+import { getDatabase, runExclusive, wipeAllTables } from "@/lib/sqlite/db";
+import { executeTwoWaySync, getPendingSyncCount } from "@/lib/sqlite/sync";
 
 interface SignOutOptions {
+  /** Sign out even if some data could not be uploaded. That data is LOST. */
   force?: boolean;
 }
 
-export async function signOut(
-  db: DBWrapper, 
-  options: SignOutOptions = { force: false }
-) {
-  let syncResult = { success: true, uploaded: 0, downloaded: 0 };
+/**
+ * Signs the user out and clears this phone's local data.
+ *
+ * Existing calls such as signOut(db) or signOut(db, { force: true }) keep working;
+ * the first argument is ignored (the real database is used), because the old code
+ * handed a query helper to a function that needs the raw SQLite connection.
+ *
+ * Errors you can catch:
+ *   SYNC_PHASE_FAILED / SYNC_VALIDATION_FAILED : something is still unsent. Ask the user,
+ *                                                then retry with { force: true } to discard it.
+ *   DB_PURGE_PHASE_FAILED                      : local cleanup failed.
+ */
+export async function signOut(_legacyDb?: unknown, options: SignOutOptions = { force: false }) {
+  const database = await getDatabase();
+  let uploaded = 0;
+  let downloaded = 0;
 
   if (!options.force) {
-    try {
-      syncResult = await executeTwoWaySync(db);
-      if (!syncResult.success) {
-        throw new Error("SYNC_VALIDATION_FAILED");
+    // 1. Push everything this phone has that the server does not
+    const result = await executeTwoWaySync(database);
+    uploaded = result.uploaded;
+    downloaded = result.downloaded;
+
+    // 2. Do not delete the local database while unsent sales or edits remain
+    const pending = await getPendingSyncCount(database);
+    if (pending > 0) {
+      console.error(`[SignOut] ${pending} unsent record(s) remain. Sign-out cancelled.`);
+      throw new Error(result.error ? "SYNC_PHASE_FAILED" : "SYNC_VALIDATION_FAILED");
+    }
+  }
+
+  // 3. End the cloud session (a failure here must not trap the user)
+  try {
+    const { error } = await supabase.auth.signOut();
+    if (error) console.error("Supabase rejected the sign-out request:", error);
+  } catch (err) {
+    console.error("Remote sign-out failed:", err);
+  }
+
+  // 4. Clear user data but KEEP staff_roles and payment_methods. They are fixed lookup
+  //    tables that are only created at app start, so wiping them would turn every next
+  //    login in the same app session into a role-less user.
+  try {
+    await runExclusive(async () => {
+      await database.execAsync("PRAGMA foreign_keys = OFF;");
+      try {
+        await wipeAllTables(database);
+      } finally {
+        await database.execAsync("PRAGMA foreign_keys = ON;");
       }
-    } catch (syncError) {
-      console.error("⚠️ [SignOut Pre-flight Sync Failed]:", syncError);
-      throw new Error("SYNC_PHASE_FAILED");
-    }
-  }
-
-  try {
-    const { error: authError } = await supabase.auth.signOut();
-    if (authError) {
-      console.error("Supabase cloud engine rejected native sign-out token:", authError);
-    }
-  } catch (authErr) {
-    console.error("Failed executing remote cloud auth sign out:", authErr);
-  }
-
-  try {
-    // Temporarily disable foreign keys to safely purge all normalized local tables
-    await db.run("PRAGMA foreign_keys = OFF;");
-
-    const tables = [
-      "sale_items",
-      "sale_receipts",
-      "product_variants",
-      "product_types",
-      "categories",
-      "staff_invites",
-      "staff",
-      "staff_profiles",
-      "staff_roles",
-      "payment_methods",
-      "shops",
-      "deletions_outbox",
-    ];
-
-    for (const table of tables) {
-      await db.run(`DELETE FROM ${table};`);
-    }
-
-    await db.run("PRAGMA foreign_keys = ON;");
-    await db.run("VACUUM;");
+    });
+    await database.execAsync("VACUUM;");
   } catch (dbError) {
-    // Ensure foreign keys are re-enabled even if an error occurs
-    try {
-      await db.run("PRAGMA foreign_keys = ON;");
-    } catch {}
-
-    console.error("SQLite database cache purge failed due to active engine locks:", dbError);
+    console.error("SQLite cache purge failed:", dbError);
     throw new Error("DB_PURGE_PHASE_FAILED");
   }
 
-  return {
-    uploaded: syncResult.uploaded,
-    downloaded: syncResult.downloaded,
-  };
+  return { uploaded, downloaded };
 }

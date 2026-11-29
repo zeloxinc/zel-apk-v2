@@ -1,5 +1,3 @@
-
-
 import React from "react";
 import { View, Text, TouchableOpacity, useWindowDimensions } from "react-native";
 import Animated, {
@@ -7,6 +5,7 @@ import Animated, {
   useSharedValue,
 } from "react-native-reanimated";
 import { useRouter } from "expo-router";
+import { useCurrentStaff } from "@/lib/hooks/use-current-staff";
 import {
   useActiveShop,
   useDashboardStats,
@@ -55,6 +54,7 @@ export default function DashboardHomeScreen() {
     scrollY.value = e.contentOffset.y;
   });
 
+  const { staff } = useCurrentStaff();
   const shop = useActiveShop();
   const shopId = shop?.shop_id;
   const stats = useDashboardStats(shopId)
@@ -77,7 +77,7 @@ export default function DashboardHomeScreen() {
       {!isTablet && (
         <MobileHomeHeader
           scrollY={scrollY}
-          userName={shop.shop_name}
+          userName={staff.name}
           shopName={shop.shop_name}
           onBellClick={() => {}}
           onAvatarClick={() => {}}

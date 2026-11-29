@@ -10,9 +10,11 @@ interface CartSheetProps {
   cartTotalItems: number;
   cartSubtotal: number;
   paymentMethod: string;
+  isSaving?: boolean;
+  saleError?: string | null;
   onPaymentMethodChange: (val: string) => void;
   onUpdateQuantity: (variantId: string, delta: number) => void;
-  onCompleteSale: () => void;
+  onCompleteSale: () => void | Promise<unknown>;
 }
 
 export function CartSheet({ open, onClose, ...cartProps }: CartSheetProps) {

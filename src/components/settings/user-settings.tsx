@@ -1,25 +1,18 @@
 import React, { useEffect, useState } from "react";
-import {
-  View,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  ScrollView,
-  Alert,
-  ActivityIndicator,
-} from "react-native";
+import { View, Text, TextInput, TouchableOpacity, Alert, ActivityIndicator } from "react-native";
 import { WifiOff, LogOut } from "lucide-react-native";
-import { signOut } from "@/lib/hooks/sign-out";
-import { db } from "@/lib/sqlite/db";
 import { router } from "expo-router";
+import { supabase } from "@/lib/db/supabase";
+import { db } from "@/lib/sqlite/db";
+import { getActiveStaff, type ActiveStaff } from "@/lib/sqlite/session";
+import { signOut } from "@/lib/hooks/sign-out";
+import { updateMyProfile } from "@/lib/staff/staff-actions";
 
-interface UserProfileData {
-  profile_user_id: string;
-  staff_id: string;
-  profile_full_name: string;
-  role_name: string;
-  shop_id: string;
-  profile_phone_number?: string | null;
+interface ProfileDetails {
+  staff: ActiveStaff;
+  shopName: string;
+  email: string;
+  phone: string; // digits after +254, e.g. "712345678"
 }
 
 function AvatarCircle({ name, size = 48 }: { name: string; size?: number }) {
@@ -92,46 +85,66 @@ function Field({ label, value, onChange, placeholder, disabled, error, keyboardT
   );
 }
 
+function InfoRow({ label, value }: { label: string; value: string }) {
+  return (
+    <View className="flex-row items-center justify-between py-2">
+      <Text className="text-xs text-muted-foreground font-primary">{label}</Text>
+      <Text className="text-xs text-foreground font-secondary flex-shrink ml-4" numberOfLines={1}>
+        {value}
+      </Text>
+    </View>
+  );
+}
+
 interface UserSettingsProps {
-  userId?: string;
   isOnline?: boolean;
 }
 
-export function UserSettings({ userId, isOnline = true }: UserSettingsProps) {
-  const [profile, setProfile]     = useState<UserProfileData | null>(null);
-  const [loading, setLoading]     = useState(true);
-  const [saving, setSaving]       = useState(false);
+// No ScrollView in here on purpose: this component lives inside the settings page's own
+// ScrollView (a nested vertical ScrollView would not size or scroll correctly).
+export function UserSettings({ isOnline = true }: UserSettingsProps) {
+  const [details, setDetails] = useState<ProfileDetails | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
 
-  const [nameInput, setNameInput]   = useState("");
+  const [nameInput, setNameInput] = useState("");
   const [phoneInput, setPhoneInput] = useState("");
 
-  // 1. Fetch user profile from SQLite "profiles" table
   useEffect(() => {
     let cancelled = false;
 
     async function loadProfile() {
       setLoading(true);
       try {
-        const query = userId
-          ? `SELECT profile_user_id, staff_id, profile_full_name, role_name, shop_id
-             FROM profiles
-             WHERE profile_user_id = ?
-             LIMIT 1`
-          : `SELECT profile_user_id, staff_id, profile_full_name, role_name, shop_id
-             FROM profiles
-             LIMIT 1`;
+        const staff = await getActiveStaff();
+        if (!staff) return;
 
-        const params = userId ? [userId] : [];
-        const rows = await db.selectAll<UserProfileData>(query, params);
+        const profile = await db.selectFirst<{ profile_phone_number: string | null }>(
+          "SELECT profile_phone_number FROM staff_profiles WHERE profile_user_id = ? LIMIT 1",
+          [staff.staff_user_id]
+        );
+        const shop = await db.selectFirst<{ shop_name: string }>(
+          "SELECT shop_name FROM shops WHERE shop_id = ? LIMIT 1",
+          [staff.staff_shop_id]
+        );
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
 
-        if (rows.length > 0 && !cancelled) {
-          const user = rows[0];
-          setProfile(user);
-          setNameInput(user.profile_full_name || "");
-          setPhoneInput((user.profile_phone_number || "").replace(/^\+254/, ""));
+        const phone = (profile?.profile_phone_number || "").replace(/^\+254/, "");
+
+        if (!cancelled) {
+          setDetails({
+            staff,
+            shopName: shop?.shop_name ?? "",
+            email: session?.user?.email ?? "",
+            phone,
+          });
+          setNameInput(staff.full_name);
+          setPhoneInput(phone);
         }
       } catch (error) {
-        console.error("Failed to fetch user profile from SQLite:", error);
+        console.error("Failed to load user profile:", error);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -141,116 +154,98 @@ export function UserSettings({ userId, isOnline = true }: UserSettingsProps) {
     return () => {
       cancelled = true;
     };
-  }, [userId]);
+  }, []);
 
-  const initialPhone  = (profile?.profile_phone_number || "").replace(/^\+254/, "");
-  const isPhoneValid  = !phoneInput || /^[17]\d{8}$/.test(phoneInput.trim());
-  const isNameValid   = nameInput.trim().length > 0;
-  const isFormDirty   = profile
-    ? nameInput.trim() !== profile.profile_full_name || phoneInput.trim() !== initialPhone
+  const isPhoneValid = !phoneInput || /^[17]\d{8}$/.test(phoneInput.trim());
+  const isNameValid = nameInput.trim().length > 0;
+  const isFormDirty = details
+    ? nameInput.trim() !== details.staff.full_name || phoneInput.trim() !== details.phone
     : false;
-  const isSaveDisabled = !isFormDirty || !isPhoneValid || !isNameValid || saving || !isOnline || !profile;
+  const isSaveDisabled = !isFormDirty || !isPhoneValid || !isNameValid || saving || !isOnline || !details;
 
-  // 2. Persist profile updates to local SQLite DB
   const handleSave = async () => {
-    if (isSaveDisabled || !profile) return;
+    if (isSaveDisabled || !details) return;
     setSaving(true);
     try {
-      const fullPhone = phoneInput.trim() ? `+254${phoneInput.trim()}` : null;
-
-      await db.run(
-        `UPDATE profiles 
-         SET profile_full_name = ?
-         WHERE profile_user_id = ?`,
-        [nameInput.trim(), profile.profile_user_id]
-      );
-
-      setProfile({
-        ...profile,
-        profile_full_name: nameInput.trim(),
-        profile_phone_number: fullPhone,
+      const phone = phoneInput.trim() ? `+254${phoneInput.trim()}` : null;
+      await updateMyProfile(details.staff.staff_user_id, {
+        fullName: nameInput.trim(),
+        phone,
       });
 
-      Alert.alert("Profile Updated", "Your details have been saved successfully.");
+      setDetails({
+        ...details,
+        staff: { ...details.staff, full_name: nameInput.trim() },
+        phone: phoneInput.trim(),
+      });
+      Alert.alert("Profile Updated", "Your details have been saved.");
     } catch (error) {
-      console.error("Failed to update profile in SQLite:", error);
-      Alert.alert("Error", "Could not update user profile.");
+      Alert.alert(
+        "Could not update profile",
+        error instanceof Error ? error.message : "Something went wrong."
+      );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const attemptSignOut = async (force: boolean) => {
+    try {
+      await signOut(undefined, { force });
+      router.replace("/(auth)/login");
+    } catch (err) {
+      const code = err instanceof Error ? err.message : "";
+
+      if (!force && (code === "SYNC_PHASE_FAILED" || code === "SYNC_VALIDATION_FAILED")) {
+        Alert.alert(
+          "Some data has not been uploaded",
+          code === "SYNC_PHASE_FAILED"
+            ? "We could not reach the server. If you log out now, sales and changes that have not been uploaded will be lost."
+            : "Some sales or changes were rejected by the server. If you log out now they will be lost.",
+          [
+            { text: "Cancel", style: "cancel" },
+            { text: "Log Out Anyway", style: "destructive", onPress: () => attemptSignOut(true) },
+          ]
+        );
+      } else {
+        Alert.alert("Sign out failed", "Could not complete the sign out. Please try again.");
+      }
     }
   };
 
   const handleLogout = () => {
     Alert.alert(
       "Log Out",
-      "Are you sure you want to log out? Any unsynced data will be backed up prior to signing out.",
+      "Your unsent sales and changes are uploaded first. Then this phone's data is cleared.",
       [
         { text: "Cancel", style: "cancel" },
-        {
-          text: "Log Out",
-          style: "destructive",
-          onPress: async () => {
-            try {
-              await signOut(db);
-              Alert.alert("Logged Out", "Session cleared and local cache purged.");
-              router.replace("/(auth)/login");
-            } catch (err: any) {
-              if (err?.message === "SYNC_PHASE_FAILED") {
-                Alert.alert(
-                  "Sync Failed",
-                  "Could not sync local changes to the cloud. Do you want to force log out anyway? (Unsynced local changes may be lost)",
-                  [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Force Log Out",
-                      style: "destructive",
-                      onPress: async () => {
-                        try {
-                          await signOut(db, { force: true });
-                          Alert.alert("Logged Out", "Session cleared forcefully.");
-                          router.replace("/(auth)/login");
-                        } catch (forceErr) {
-                          Alert.alert("Error", "Failed to clear local database cache.");
-                        }
-                      },
-                    },
-                  ]
-                );
-              } else {
-                Alert.alert("Sign Out Failed", "Could not complete sign out sequence.");
-              }
-            }
-          },
-        },
+        { text: "Log Out", style: "destructive", onPress: () => attemptSignOut(false) },
       ]
     );
   };
 
   if (loading) {
     return (
-      <View className="flex-1 items-center justify-center py-12">
-        <ActivityIndicator size="large" color="#111827" />
+      <View className="items-center justify-center py-12">
+        <ActivityIndicator size="small" color="#111827" />
       </View>
     );
   }
 
-  if (!profile) {
+  if (!details) {
     return (
-      <View className="flex-1 items-center justify-center py-12 px-4">
-        <Text className="text-sm font-semibold text-muted-foreground font-secondary">
-          No profile found on this local database.
+      <View className="items-center justify-center py-12 px-4">
+        <Text className="text-sm font-semibold text-muted-foreground font-secondary text-center">
+          No signed-in profile found on this phone.
         </Text>
       </View>
     );
   }
 
+  const { staff } = details;
+
   return (
-    <ScrollView
-      className="flex-1"
-      contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}
-      showsVerticalScrollIndicator={false}
-      keyboardShouldPersistTaps="handled"
-    >
+    <View className="px-4 pb-4">
       {!isOnline && (
         <View className="flex-row items-center gap-2.5 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 mb-5">
           <WifiOff size={16} color="#92400e" />
@@ -260,21 +255,29 @@ export function UserSettings({ userId, isOnline = true }: UserSettingsProps) {
         </View>
       )}
 
-      <View className="flex-row items-center gap-4 p-4 rounded-2xl bg-card border border-border mb-6">
-        <AvatarCircle name={profile.profile_full_name} size={56} />
+      <View className="flex-row items-center gap-4 p-4 rounded-2xl bg-card border border-border mb-4">
+        <AvatarCircle name={staff.full_name} size={56} />
         <View className="flex-1 min-w-0">
           <Text className="text-base text-foreground font-heading" numberOfLines={1}>
-            {profile.profile_full_name}
+            {staff.full_name || "Unnamed"}
           </Text>
           <Text className="text-xs text-muted-foreground font-primary mt-0.5" numberOfLines={1}>
-            {profile.profile_user_id}
+            {details.shopName || "My Shop"}
           </Text>
           <View className="mt-2 self-start bg-primary rounded-md px-2.5 py-0.5">
             <Text className="text-[11px] text-primary-foreground font-heading tracking-wide">
-              {(profile.role_name || "Cashier").toUpperCase()}
+              {staff.role_name.toUpperCase()}
             </Text>
           </View>
         </View>
+      </View>
+
+      <View className="rounded-2xl bg-card border border-border px-4 mb-5">
+        <InfoRow label="Email" value={details.email || "Not available"} />
+        <View className="h-px bg-border" />
+        <InfoRow label="Phone" value={details.phone ? `+254${details.phone}` : "Not set"} />
+        <View className="h-px bg-border" />
+        <InfoRow label="Shop" value={details.shopName || "-"} />
       </View>
 
       <View className="gap-4">
@@ -290,7 +293,7 @@ export function UserSettings({ userId, isOnline = true }: UserSettingsProps) {
           <Field
             label="Contact Number (Optional)"
             value={phoneInput}
-            onChange={(t) => setPhoneInput(t.replace(/\D/g, ""))}
+            onChange={(t) => setPhoneInput(t.replace(/\D/g, "").slice(0, 9))}
             placeholder="712345678"
             keyboardType="phone-pad"
             disabled={!isOnline}
@@ -333,11 +336,9 @@ export function UserSettings({ userId, isOnline = true }: UserSettingsProps) {
           className="flex-row items-center gap-2 px-5 h-11 rounded-xl border border-border bg-card"
         >
           <LogOut size={15} color="#ef4444" />
-          <Text className="text-sm font-semibold text-destructive font-secondary">
-            Logout
-          </Text>
+          <Text className="text-sm font-semibold text-destructive font-secondary">Logout</Text>
         </TouchableOpacity>
       </View>
-    </ScrollView>
+    </View>
   );
 }

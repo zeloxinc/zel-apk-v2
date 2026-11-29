@@ -1,6 +1,7 @@
 import * as SQLite from "expo-sqlite";
 import { supabase } from "@/lib/db/supabase";
-import { getDatabase, wipeAllTables } from "@/lib/sqlite/db";
+import { getDatabase, runExclusive, wipeAllTables } from "@/lib/sqlite/db";
+import { expectedLocalStock, getPendingStock, type PendingStock } from "@/lib/sqlite/syncmodules/shared";
 
 type Row = Record<string, any>;
 
@@ -271,8 +272,14 @@ async function writeProductTypes(db: SQLite.SQLiteDatabase, rows: Row[]) {
   }
 }
 
-async function writeVariants(db: SQLite.SQLiteDatabase, rows: Row[]) {
+async function writeVariants(
+  db: SQLite.SQLiteDatabase,
+  rows: Row[],
+  pending: Map<string, PendingStock>
+) {
   for (const v of rows) {
+    // The server number does not include sales/adjustments still waiting on this phone.
+    const stock = expectedLocalStock(Number(v.variant_current_stock || 0), pending.get(v.variant_id));
     await db.runAsync(
       `INSERT INTO product_variants (
          variant_id, variant_product_type_id, variant_shop_id, variant_sku,
@@ -302,7 +309,7 @@ async function writeVariants(db: SQLite.SQLiteDatabase, rows: Row[]) {
         v.variant_unit_measure ?? "Per Piece",
         Number(v.variant_buying_price || 0),
         Number(v.variant_selling_price || 0),
-        Number(v.variant_current_stock || 0),
+        stock,
         Number(v.variant_min_stock_level ?? 5),
         toInt(v.variant_is_active),
       ]
@@ -374,7 +381,8 @@ async function writeSaleItems(db: SQLite.SQLiteDatabase, rows: Row[]) {
 export async function seedLocalDatabase(
   userId: string,
   initialShopId: string | null = null,
-  dbInstance?: SQLite.SQLiteDatabase
+  dbInstance?: SQLite.SQLiteDatabase,
+  stats?: { downloaded: number }
 ): Promise<string | null> {
   const db = dbInstance ?? (await getDatabase());
 
@@ -405,13 +413,15 @@ export async function seedLocalDatabase(
 
   // User belongs to no shop: keep profile + user id only.
   if (!mine) {
-    await withForeignKeysOff(db, () =>
-      db.withTransactionAsync(async () => {
-        if (userChanged) await wipeAllTables(db);
-        await writeProfiles(db, [profile]);
-        await setSetting(db, "current_user_id", userId);
-        await db.runAsync("DELETE FROM settings WHERE key = 'active_shop_id'");
-      })
+    await runExclusive(() =>
+      withForeignKeysOff(db, () =>
+        db.withTransactionAsync(async () => {
+          if (userChanged) await wipeAllTables(db);
+          await writeProfiles(db, [profile]);
+          await setSetting(db, "current_user_id", userId);
+          await db.runAsync("DELETE FROM settings WHERE key = 'active_shop_id'");
+        })
+      )
     );
     return null;
   }
@@ -448,11 +458,20 @@ export async function seedLocalDatabase(
   if (profilesError) throw new Error(`Failed to fetch staff profiles: ${profilesError.message}`);
   for (const p of otherProfiles ?? []) profilesById.set(p.profile_user_id, p);
 
+  if (stats) {
+    stats.downloaded =
+      categories.length + productTypes.length + variants.length + receipts.length + saleItems.length;
+  }
+
   /* ---------------- Phase 2: write (single transaction) ---------------- */
 
-  await withForeignKeysOff(db, () =>
+  await runExclusive(() =>
+    withForeignKeysOff(db, () =>
     db.withTransactionAsync(async () => {
       if (userChanged) await wipeAllTables(db);
+
+      // Read pending local stock effects INSIDE the lock, right before writing.
+      const pending = await getPendingStock(db);
 
       // Mark this shop's already-synced rows as stale (2). Anything the server
       // still has is revived to 1 by the upserts; whatever stays 2 was deleted
@@ -476,7 +495,7 @@ export async function seedLocalDatabase(
       await writeStaff(db, shopId, shopStaff);
       await writeCategories(db, shopId, categories);
       await writeProductTypes(db, productTypes);
-      await writeVariants(db, variants);
+      await writeVariants(db, variants, pending);
       await writeReceipts(db, receipts);
       await writeSaleItems(db, saleItems);
 
@@ -493,6 +512,7 @@ export async function seedLocalDatabase(
       await setSetting(db, "current_user_id", userId);
       await setSetting(db, "active_shop_id", shopId);
     })
+    )
   );
 
   return shopId;

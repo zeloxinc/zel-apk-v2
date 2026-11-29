@@ -8,7 +8,8 @@ interface MobileProductFormDrawerProps {
   onOpenChange: (open: boolean) => void;
   shopId: string;
   product?: ProductWithVariants;
-  onSuccess: (result: ProductFormSuccessResult) => void;
+  /** May be async. If it throws, the drawer stays open and the form shows the error. */
+  onSuccess: (result: ProductFormSuccessResult) => void | Promise<void>;
 }
 
 export function MobileProductFormDrawer({
@@ -38,8 +39,9 @@ export function MobileProductFormDrawer({
           <ProductForm
             shopId={shopId}
             product={product}
-            onSuccess={(result) => {
-              onSuccess(result);
+            onSuccess={async (result) => {
+              // Close only after the save really succeeded
+              await onSuccess(result);
               onOpenChange(false);
             }}
             onCancel={() => onOpenChange(false)}

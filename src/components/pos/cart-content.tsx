@@ -9,9 +9,11 @@ interface CartContentProps {
   cartTotalItems: number;
   cartSubtotal: number;
   paymentMethod: string;
+  isSaving?: boolean;
+  saleError?: string | null;
   onPaymentMethodChange: (val: string) => void;
   onUpdateQuantity: (variantId: string, delta: number) => void;
-  onCompleteSale: () => void;
+  onCompleteSale: () => void | Promise<unknown>;
 }
 
 export function CartContent({
@@ -19,6 +21,8 @@ export function CartContent({
   cartTotalItems,
   cartSubtotal,
   paymentMethod,
+  isSaving = false,
+  saleError = null,
   onPaymentMethodChange,
   onUpdateQuantity,
   onCompleteSale,
@@ -54,6 +58,7 @@ export function CartContent({
                   variant="outline"
                   size="icon"
                   className="h-8 w-8 rounded-md"
+                  disabled={isSaving}
                   onPress={() => onUpdateQuantity(item.variant.variant_id, -1)}
                 >
                   {item.quantity === 1 ? (
@@ -67,6 +72,7 @@ export function CartContent({
                   variant="outline"
                   size="icon"
                   className="h-8 w-8 rounded-md"
+                  disabled={isSaving}
                   onPress={() => onUpdateQuantity(item.variant.variant_id, 1)}
                 >
                   <Plus size={14} />
@@ -128,8 +134,18 @@ export function CartContent({
           </View>
         </View>
 
-        <Button onPress={onCompleteSale} disabled={cart.length === 0} className="w-full h-14 rounded-xl">
-          <Text className="text-base font-heading text-primary-foreground">Complete Sale</Text>
+        {saleError && (
+          <Text className="text-[13px] text-red-500 font-secondary text-center">{saleError}</Text>
+        )}
+
+        <Button
+          onPress={onCompleteSale}
+          disabled={cart.length === 0 || isSaving}
+          className="w-full h-14 rounded-xl disabled:opacity-40"
+        >
+          <Text className="text-base font-heading text-primary-foreground">
+            {isSaving ? "Saving…" : "Complete Sale"}
+          </Text>
         </Button>
       </View>
     </View>

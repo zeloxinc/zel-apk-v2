@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { db, LocalSaleReceipt, LocalSaleItem } from "@/lib/sqlite/db";
+import { getActiveStaff } from "@/lib/sqlite/session";
 
 export interface EnhancedSaleItem {
   variantName: string;
@@ -27,49 +28,63 @@ interface RawItemRow extends LocalSaleItem {
   variant_name: string | null;
 }
 
+// A cashier sees their own sales of the last 7 days (enough for "today" and "this week").
+const CASHIER_WINDOW_DAYS = 7;
+
 export function useSalesReceipts() {
   const [receipts, setReceipts] = useState<EnhancedSaleReceipt[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const loadedOnce = useRef(false);
 
   const fetchReceipts = useCallback(async () => {
-    setLoading(true);
+    // Spinner only on the first load; later refreshes update the list in place.
+    if (!loadedOnce.current) setLoading(true);
     setError(null);
 
     try {
-      // 1. Fetch receipts with staff names joined through normalized staff & staff_profiles tables
-      const rawReceipts = await db.selectAll<RawReceiptRow>(`
-        SELECT 
-          r.receipt_id,
-          r.receipt_shop_id,
-          r.receipt_staff_id,
-          r.receipt_total_amount,
-          r.receipt_payment_method_id,
-          r.receipt_created_at,
-          r.synced,
-          COALESCE(sp.profile_full_name, 'Cashier') AS staff_name
-        FROM sale_receipts r
-        LEFT JOIN staff s ON r.receipt_staff_id = s.staff_id
-        LEFT JOIN staff_profiles sp ON s.staff_user_id = sp.profile_user_id
-        ORDER BY r.receipt_created_at DESC;
-      `);
+      const staff = await getActiveStaff();
+      if (!staff) {
+        setReceipts([]);
+        return;
+      }
 
-      // 2. Fetch all sale items with variant names attached from product_variants
-      const rawItems = await db.selectAll<RawItemRow>(`
-        SELECT 
-          i.sale_item_id,
-          i.sale_item_receipt_id,
-          i.sale_item_variant_id,
-          i.sale_item_quantity,
-          i.sale_item_unit_price,
-          COALESCE(v.variant_name, 'Unknown item') AS variant_name
-        FROM sale_items i
-        LEFT JOIN product_variants v ON i.sale_item_variant_id = v.variant_id;
-      `);
+      // Same filter for receipts and items.
+      let where = "r.receipt_shop_id = ?";
+      const params: unknown[] = [staff.staff_shop_id];
 
-      // 3. Map items to their corresponding receipt IDs
+      if (staff.role === "cashier") {
+        const since = new Date();
+        since.setDate(since.getDate() - CASHIER_WINDOW_DAYS);
+        since.setHours(0, 0, 0, 0);
+        where += " AND r.receipt_staff_id = ? AND r.receipt_created_at >= ?";
+        params.push(staff.staff_id, since.toISOString());
+      }
+
+      const rawReceipts = await db.selectAll<RawReceiptRow>(
+        `SELECT r.receipt_id, r.receipt_shop_id, r.receipt_staff_id, r.receipt_total_amount,
+                r.receipt_payment_method_id, r.receipt_created_at, r.synced,
+                COALESCE(sp.profile_full_name, 'Cashier') AS staff_name
+           FROM sale_receipts r
+           LEFT JOIN staff s ON r.receipt_staff_id = s.staff_id
+           LEFT JOIN staff_profiles sp ON s.staff_user_id = sp.profile_user_id
+          WHERE ${where}
+          ORDER BY r.receipt_created_at DESC`,
+        params
+      );
+
+      const rawItems = await db.selectAll<RawItemRow>(
+        `SELECT i.sale_item_id, i.sale_item_receipt_id, i.sale_item_variant_id,
+                i.sale_item_quantity, i.sale_item_unit_price,
+                COALESCE(v.variant_name, 'Unknown item') AS variant_name
+           FROM sale_items i
+           JOIN sale_receipts r ON r.receipt_id = i.sale_item_receipt_id
+           LEFT JOIN product_variants v ON i.sale_item_variant_id = v.variant_id
+          WHERE ${where}`,
+        params
+      );
+
       const itemsByReceipt = new Map<string, EnhancedSaleItem[]>();
-
       for (const item of rawItems) {
         const list = itemsByReceipt.get(item.sale_item_receipt_id) ?? [];
         list.push({
@@ -80,18 +95,18 @@ export function useSalesReceipts() {
         itemsByReceipt.set(item.sale_item_receipt_id, list);
       }
 
-      // 4. Combine into final receipt structure
-      const enriched: EnhancedSaleReceipt[] = rawReceipts.map((r) => ({
-        ...r,
-        staff_name: r.staff_name || "Cashier",
-        items: itemsByReceipt.get(r.receipt_id) ?? [],
-      }));
-
-      setReceipts(enriched);
+      setReceipts(
+        rawReceipts.map((r) => ({
+          ...r,
+          staff_name: r.staff_name || "Cashier",
+          items: itemsByReceipt.get(r.receipt_id) ?? [],
+        }))
+      );
     } catch (err) {
       console.error("[useSalesReceipts] Error querying SQLite:", err);
       setError(err instanceof Error ? err.message : "Failed to load receipts");
     } finally {
+      loadedOnce.current = true;
       setLoading(false);
     }
   }, []);
@@ -104,18 +119,13 @@ export function useSalesReceipts() {
 }
 
 // ============================================================================
-// Helper Hooks (Dashboard Stats & Grouping)
+// Helper hooks (dashboard stats and grouping)
 // ============================================================================
 
 export function useSalesDashboardStats(receipts: EnhancedSaleReceipt[]) {
   return useMemo(() => {
     const now = new Date();
-
-    const startOfToday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate()
-    ).getTime();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
 
     const startOfWeek = new Date(now);
     startOfWeek.setDate(now.getDate() - now.getDay());
@@ -132,7 +142,7 @@ export function useSalesDashboardStats(receipts: EnhancedSaleReceipt[]) {
       const rTime = new Date(r.receipt_created_at).getTime();
 
       totalSalesValue += amt;
-      if (r.synced === 0) pendingSyncCount++;
+      if (r.synced <= 0) pendingSyncCount++; // 0 = waiting, -1 = rejected by the server
       if (rTime >= startOfToday) dailyTotal += amt;
       if (rTime >= startOfWeekTime) weeklyTotal += amt;
     });
@@ -154,16 +164,8 @@ export function useGroupedTransactions(receipts: EnhancedSaleReceipt[]) {
     receipts.forEach((r) => {
       const d = new Date(r.receipt_created_at);
 
-      const monthKey = d.toLocaleString("en-US", {
-        month: "long",
-        year: "numeric",
-      });
-
-      const dayKey = d.toLocaleString("en-US", {
-        weekday: "long",
-        month: "long",
-        day: "2-digit",
-      });
+      const monthKey = d.toLocaleString("en-US", { month: "long", year: "numeric" });
+      const dayKey = d.toLocaleString("en-US", { weekday: "long", month: "long", day: "2-digit" });
 
       if (!groups[monthKey]) groups[monthKey] = {};
       if (!groups[monthKey][dayKey]) groups[monthKey][dayKey] = [];

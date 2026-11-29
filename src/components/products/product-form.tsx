@@ -1,4 +1,11 @@
-import { useEffect, useState } from "react";
+// =====================================================================
+// FILE: src/components/products/product-form.tsx
+//
+// REPLACE everything from the first line of the file down to (but NOT including)
+// the `return (` of the ProductForm component with the code below.
+// The JSX that follows stays, apart from the 3 small edits listed at the bottom.
+// =====================================================================
+import { useState } from "react";
 import { View, ScrollView, TextInput, Pressable } from "react-native";
 import { randomUUID } from "expo-crypto";
 import { Button } from "@/components/ui/button";
@@ -10,7 +17,7 @@ import {
   AccordionContent,
 } from "@/components/ui/accordion";
 import { Plus, Trash2, Layers } from "lucide-react-native";
-import type { InventoryVariant, ProductWithVariants } from "@/lib/hooks/use-inventory";
+import type { InventoryVariantInput, ProductWithVariants } from "@/lib/hooks/use-inventory";
 
 export interface VariantDraft {
   variant_id?: string;
@@ -25,7 +32,7 @@ export interface VariantDraft {
 export interface ProductFormSuccessResult {
   product_id: string;
   product_name: string;
-  variants: InventoryVariant[];
+  variants: InventoryVariantInput[];
   deletedVariantIds: string[];
 }
 
@@ -50,10 +57,35 @@ function computeSku(productName: string, variantName: string, index: number): st
   return `${productPart}-${variantPart}`;
 }
 
+function uniqueSku(base: string, taken: Set<string>): string {
+  if (!taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+}
+
+/**
+ * Generates SKUs ONLY for variants that do not exist yet (no variant_id) and keeps
+ * every SKU unique. Saved variants keep their SKU forever: the old code rewrote the
+ * SKU of every existing variant as soon as the edit form opened.
+ */
+function withGeneratedSkus(list: VariantDraft[], productName: string): VariantDraft[] {
+  const taken = new Set(list.filter((v) => v.variant_id).map((v) => v.variant_sku));
+  return list.map((v, i) => {
+    if (v.variant_id) return v;
+    const sku = uniqueSku(computeSku(productName, v.variant_name, i), taken);
+    taken.add(sku);
+    return { ...v, variant_sku: sku };
+  });
+}
+
+const invalidMoney = (s: string) => s.trim() === "" || isNaN(Number(s)) || Number(s) < 0;
+
 interface ProductFormProps {
   shopId: string;
   product?: ProductWithVariants;
-  onSuccess: (result: ProductFormSuccessResult) => void;
+  /** May be async. A thrown error is shown inside the form and the form stays open. */
+  onSuccess: (result: ProductFormSuccessResult) => void | Promise<void>;
   onCancel: () => void;
 }
 
@@ -61,52 +93,60 @@ export function ProductForm({ shopId, product, onSuccess, onCancel }: ProductFor
   const isEdit = !!product;
 
   const [productName, setProductName] = useState(product?.product_name ?? "");
-  const [variants, setVariants] = useState<VariantDraft[]>(
-    product?.variants.map((v) => ({
-      variant_id: v.variant_id,
-      variant_name: v.variant_name,
-      variant_sku: v.variant_sku,
-      variant_buying_price: String(v.variant_buying_price),
-      variant_selling_price: String(v.variant_selling_price),
-      variant_unit_measure: v.variant_unit_measure,
-      variant_current_stock: String(v.variant_current_stock),
-    })) ?? [emptyVariant()],
+  const [variants, setVariants] = useState<VariantDraft[]>(() =>
+    withGeneratedSkus(
+      product?.variants.map((v) => ({
+        variant_id: v.variant_id,
+        variant_name: v.variant_name,
+        variant_sku: v.variant_sku,
+        variant_buying_price: String(v.variant_buying_price),
+        variant_selling_price: String(v.variant_selling_price),
+        variant_unit_measure: v.variant_unit_measure,
+        variant_current_stock: String(v.variant_current_stock),
+      })) ?? [emptyVariant()],
+      product?.product_name ?? ""
+    )
   );
 
-  // Track variant IDs removed during edit mode
+  // Track variant IDs removed during edit mode (they are soft-deleted on save)
   const [deletedVariantIds, setDeletedVariantIds] = useState<string[]>([]);
   const [openValue, setOpenValue] = useState("variant-0");
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setVariants((prev) =>
-      prev.map((v, i) => ({ ...v, variant_sku: computeSku(productName, v.variant_name, i) })),
-    );
-  }, [productName]);
+  const handleProductNameChange = (name: string) => {
+    setProductName(name);
+    setVariants((prev) => withGeneratedSkus(prev, name));
+  };
 
   const validate = () => {
     const e: Record<string, string> = {};
     if (!productName.trim()) e.productName = "Product name is required";
+
+    const seen = new Set<string>();
     variants.forEach((v, i) => {
-      if (!v.variant_name.trim()) e[`v${i}_name`] = "Required";
-      if (!v.variant_selling_price) e[`v${i}_sell`] = "Required";
-      if (!v.variant_buying_price) e[`v${i}_buy`] = "Required";
+      const name = v.variant_name.trim();
+      if (!name) e[`v${i}_name`] = "Required";
+      else if (seen.has(name.toLowerCase())) e[`v${i}_name`] = "Duplicate variant name";
+      else seen.add(name.toLowerCase());
+
+      if (invalidMoney(v.variant_selling_price)) e[`v${i}_sell`] = "Enter a valid price";
+      if (invalidMoney(v.variant_buying_price)) e[`v${i}_buy`] = "Enter a valid price";
+
+      const stock = v.variant_current_stock.trim();
+      if (stock !== "" && !/^\d+$/.test(stock)) e[`v${i}_stock`] = "Whole numbers only";
     });
+
     setErrors(e);
     return Object.keys(e).length === 0;
   };
 
   const updateVariant = (index: number, field: keyof VariantDraft, value: string) => {
-    setVariants((prev) =>
-      prev.map((v, i) => {
-        if (i !== index) return v;
-        const updated = { ...v, [field]: value };
-        if (field === "variant_name") {
-          updated.variant_sku = computeSku(productName, value, index);
-        }
-        return updated;
-      }),
-    );
+    setVariants((prev) => {
+      const next = prev.map((v, i) => (i === index ? { ...v, [field]: value } : v));
+      return field === "variant_name" ? withGeneratedSkus(next, productName) : next;
+    });
   };
 
   const removeVariant = (index: number) => {
@@ -114,43 +154,92 @@ export function ProductForm({ shopId, product, onSuccess, onCancel }: ProductFor
     if (target.variant_id) {
       setDeletedVariantIds((prev) => [...prev, target.variant_id!]);
     }
-    setVariants((prev) => prev.filter((_, i) => i !== index));
+    setVariants((prev) => withGeneratedSkus(prev.filter((_, i) => i !== index), productName));
     setOpenValue("variant-0");
   };
 
   const addNewVariant = () => {
     const nextIndex = variants.length;
-    const fresh = emptyVariant();
-    fresh.variant_sku = computeSku(productName, "", nextIndex);
-    setVariants((p) => [...p, fresh]);
+    setVariants((p) => withGeneratedSkus([...p, emptyVariant()], productName));
     setOpenValue(`variant-${nextIndex}`);
   };
 
-  const handleSave = () => {
-    if (!validate()) return;
+  const handleSave = async () => {
+    if (saving || !validate()) return;
 
-    const productId = product?.product_id ?? randomUUID();
+    setSaving(true);
+    setSaveError(null);
 
-    const savedVariants: InventoryVariant[] = variants.map((v) => ({
-      variant_id: v.variant_id ?? randomUUID(),
-      variant_product_type_id: productId,
-      variant_shop_id: shopId,
-      variant_name: v.variant_name.trim(),
-      variant_sku: v.variant_sku,
-      variant_buying_price: parseFloat(v.variant_buying_price) || 0,
-      variant_selling_price: parseFloat(v.variant_selling_price) || 0,
-      variant_unit_measure: v.variant_unit_measure,
-      variant_current_stock: parseInt(v.variant_current_stock, 10) || 0,
-      synced: false, 
-    }));
+    try {
+      const productId = product?.product_id ?? randomUUID();
 
-    onSuccess({
-      product_id: productId,
-      product_name: productName.trim(),
-      variants: savedVariants,
-      deletedVariantIds,
-    });
+      const savedVariants: InventoryVariantInput[] = variants.map((v) => ({
+        variant_id: v.variant_id ?? randomUUID(),
+        variant_product_type_id: productId,
+        variant_shop_id: shopId,
+        variant_name: v.variant_name.trim(),
+        variant_sku: v.variant_sku,
+        variant_buying_price: parseFloat(v.variant_buying_price) || 0,
+        variant_selling_price: parseFloat(v.variant_selling_price) || 0,
+        variant_unit_measure: v.variant_unit_measure,
+        variant_current_stock: parseInt(v.variant_current_stock, 10) || 0,
+      }));
+
+      await onSuccess({
+        product_id: productId,
+        product_name: productName.trim(),
+        variants: savedVariants,
+        deletedVariantIds,
+      });
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Could not save the product. Please try again.");
+    } finally {
+      setSaving(false);
+    }
   };
+
+  // ---------------------------------------------------------------------
+  // keep `return (` and the JSX below exactly as it is, except these 3 edits:
+  //
+  // EDIT 1: the product name TextInput
+  //     onChangeText={setProductName}      ->   onChangeText={handleProductNameChange}
+  //
+  // EDIT 2: the "Opening Stock" block. Replace the label and the input with:
+  //     <Text className="text-xs font-heading text-neutral-500 uppercase">
+  //       {v.variant_id ? "Current Stock" : "Opening Stock"}
+  //     </Text>
+  //     <TextInput
+  //       placeholder="0"
+  //       keyboardType="numeric"
+  //       value={v.variant_current_stock}
+  //       onChangeText={(val) => updateVariant(i, "variant_current_stock", val)}
+  //       className={`h-11 px-3 rounded-lg border bg-white text-sm font-primary ${
+  //         errors[`v${i}_stock`] ? "border-red-400" : "border-neutral-200"
+  //       }`}
+  //     />
+  //     {v.variant_id && (
+  //       <Text className="text-[11px] text-neutral-400 font-primary">
+  //         Changing this records a stock adjustment.
+  //       </Text>
+  //     )}
+  //
+  // EDIT 3: the footer (the View with the Cancel and Save buttons). Replace it with:
+  //     <View className="border-t border-neutral-100 bg-white px-5 py-4 gap-3">
+  //       {saveError && (
+  //         <Text className="text-[12px] text-red-500 font-secondary">{saveError}</Text>
+  //       )}
+  //       <View className="flex-row gap-3">
+  //         <Button variant="outline" onPress={onCancel} disabled={saving} className="flex-1 h-12 rounded-xl">
+  //           <Text className="text-[13px] font-heading text-neutral-800">Cancel</Text>
+  //         </Button>
+  //         <Button onPress={handleSave} disabled={saving} className="flex-1 h-12 rounded-xl bg-neutral-900 disabled:opacity-40">
+  //           <Text className="text-[13px] font-heading text-white">
+  //             {saving ? "Saving…" : isEdit ? "Save Changes" : "Create Product"}
+  //           </Text>
+  //         </Button>
+  //       </View>
+  //     </View>
+  // ---------------------------------------------------------------------
 
   return (
     <View className="flex-1">
@@ -160,7 +249,7 @@ export function ProductForm({ shopId, product, onSuccess, onCancel }: ProductFor
           <TextInput
             placeholder="e.g. Supa Loaf, Kabras Sugar, Coca-Cola"
             value={productName}
-            onChangeText={setProductName}
+            onChangeText={handleProductNameChange}
             className={`h-11 px-3 rounded-lg border bg-white text-sm font-primary ${
               errors.productName ? "border-red-400" : "border-neutral-200"
             }`}
@@ -308,7 +397,7 @@ export function ProductForm({ shopId, product, onSuccess, onCancel }: ProductFor
                       </View>
                     </View>
 
-                    <View className="gap-1">
+                    {/*<View className="gap-1">
                       <Text className="text-xs font-heading text-neutral-500 uppercase">Opening Stock</Text>
                       <TextInput
                         placeholder="0"
@@ -317,7 +406,24 @@ export function ProductForm({ shopId, product, onSuccess, onCancel }: ProductFor
                         onChangeText={(val) => updateVariant(i, "variant_current_stock", val)}
                         className="h-11 px-3 rounded-lg border border-neutral-200 bg-white text-sm font-primary"
                       />
-                    </View>
+                    </View>*/}
+                    <Text className="text-xs font-heading text-neutral-500 uppercase">
+                           {v.variant_id ? "Current Stock" : "Opening Stock"}
+                         </Text>
+                         <TextInput
+                           placeholder="0"
+                           keyboardType="numeric"
+                           value={v.variant_current_stock}
+                           onChangeText={(val) => updateVariant(i, "variant_current_stock", val)}
+                           className={`h-11 px-3 rounded-lg border bg-white text-sm font-primary ${
+                             errors[`v${i}_stock`] ? "border-red-400" : "border-neutral-200"
+                           }`}
+                         />
+                         {v.variant_id && (
+                           <Text className="text-[11px] text-neutral-400 font-primary">
+                             Changing this records a stock adjustment.
+                           </Text>
+                         )}
                   </AccordionContent>
                 </AccordionItem>
               );
@@ -333,16 +439,22 @@ export function ProductForm({ shopId, product, onSuccess, onCancel }: ProductFor
         </View>
       </ScrollView>
 
-      <View className="border-t border-neutral-100 bg-white px-5 py-4 flex-row gap-3">
-        <Button variant="outline" onPress={onCancel} className="flex-1 h-12 rounded-xl">
-          <Text className="text-[13px] font-heading text-neutral-800">Cancel</Text>
-        </Button>
-        <Button onPress={handleSave} className="flex-1 h-12 rounded-xl bg-neutral-900">
-          <Text className="text-[13px] font-heading text-white">
-            {isEdit ? "Save Changes" : "Create Product"}
-          </Text>
-        </Button>
+      <View className="border-t border-neutral-100 bg-white px-5 py-4 gap-3">
+        {saveError && (
+          <Text className="text-[12px] text-red-500 font-secondary">{saveError}</Text>
+        )}
+        <View className="flex-row gap-3">
+          <Button variant="outline" onPress={onCancel} disabled={saving} className="flex-1 h-12 rounded-xl">
+            <Text className="text-[13px] font-heading text-neutral-800">Cancel</Text>
+          </Button>
+          <Button onPress={handleSave} disabled={saving} className="flex-1 h-12 rounded-xl bg-neutral-900 disabled:opacity-40">
+            <Text className="text-[13px] font-heading text-white">
+              {saving ? "Saving…" : isEdit ? "Save Changes" : "Create Product"}
+            </Text>
+          </Button>
+        </View>
       </View>
-    </View>
+
+      </View>
   );
 }

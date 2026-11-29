@@ -15,9 +15,11 @@ import {
   SunMoon,
   ShieldCheck,
   SlidersHorizontal,
+  Users,
 } from "lucide-react-native";
 import { ShopSettings } from "@/components/settings/shop-settings";
 import { UserSettings } from "@/components/settings/user-settings";
+import { StaffSettings } from "@/components/settings/staff-settings";
 import { NotificationSettings } from "@/components/settings/notification-settings";
 import { ThemeSettings } from "@/components/settings/theme-settings";
 import { SecuritySettings } from "@/components/settings/security-settings";
@@ -26,11 +28,12 @@ import { useSharedValue } from "react-native-reanimated";
 import { MobilePageHeader } from "@/components/header";
 // Import your database initializer & sync engine
 import { getDatabase } from "@/lib/sqlite/db";
-import { executeTwoWaySync } from "@/lib/sqlite/sync";
+import { executeTwoWaySync, getPendingSyncCount } from "@/lib/sqlite/sync";
 import { Alert } from 'react-native';
 
 // Import your custom db helper and types
 import { db, LocalShop, LocalProfile } from "@/lib/sqlite/db";
+import { getActiveStaff, normalizeRole, type StaffRole } from "@/lib/sqlite/session";
 
 // Helper component for initials avatar
 function AvatarCircle({ name, size = 64 }: { name: string; size?: number }) {
@@ -68,41 +71,49 @@ function AvatarCircle({ name, size = 64 }: { name: string; size?: number }) {
   );
 }
 
+// Who sees which section. Edit `roles` to change it.
 const ALL_SECTIONS = [
   {
     id: "shop",
     label: "Shop Settings",
     icon: Store,
     component: ShopSettings,
-    ownerOnly: true,
+    roles: ["owner"],
+  },
+  {
+    id: "staff",
+    label: "Staff",
+    icon: Users,
+    component: StaffSettings,
+    roles: ["owner", "manager"],
   },
   {
     id: "user",
     label: "User Profile",
     icon: User,
     component: UserSettings,
-    ownerOnly: false,
-  }
+    roles: ["owner", "manager", "cashier"],
+  },
   // {
   //   id: "notifications",
   //   label: "Notifications",
   //   icon: Bell,
   //   component: NotificationSettings,
-  //   ownerOnly: false,
+  //   roles: ["owner", "manager", "cashier"],
   // },
   // {
   //   id: "theme",
   //   label: "Theme",
   //   icon: SunMoon,
   //   component: ThemeSettings,
-  //   ownerOnly: false,
+  //   roles: ["owner", "manager", "cashier"],
   // },
   // {
   //   id: "security",
   //   label: "Security PIN",
   //   icon: ShieldCheck,
   //   component: SecuritySettings,
-  //   ownerOnly: false,
+  //   roles: ["owner", "manager", "cashier"],
   // },
 ] as const;
 
@@ -195,6 +206,7 @@ export default function SettingsScreen() {
 
   const [syncing, setSyncing] = useState(false);
   const [isSyncDisabled, setIsSyncDisabled] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
   
   const handleSync = async () => {
       try {
@@ -216,7 +228,7 @@ export default function SettingsScreen() {
         } else {
           Alert.alert(
             "Sync Completed with Warnings",
-            `Some items could not sync due to validation limits.\n\nUploaded: ${result.uploaded} records\nDownloaded: ${result.downloaded} records`
+            `${result.error ? "Could not reach the server. " : ""}${result.pending > 0 ? `${result.pending} item(s) are still waiting to upload.` : "Some items were rejected by the server."}\n\nUploaded: ${result.uploaded} records\nDownloaded: ${result.downloaded} records`
           );
         }
       } catch (error) {
@@ -228,6 +240,10 @@ export default function SettingsScreen() {
       } finally {
         setSyncing(false);
         setIsSyncDisabled(false);
+        getDatabase()
+          .then((database) => getPendingSyncCount(database))
+          .then(setPendingCount)
+          .catch(() => {});
       }
     };
 
@@ -239,17 +255,27 @@ export default function SettingsScreen() {
       try {
         setLoading(true);
 
-        // Query using your custom `db` helper matching your `shops` & `profiles` schema
-        const shopResult = await db.selectFirst<LocalShop>(
-          `SELECT shop_id, shop_name FROM shops LIMIT 1;`,
-        );
+        // The old queries read a `profiles` table that does not exist, so the profile never
+        // loaded and everybody looked like a non-owner. Use the signed-in staff member.
+        const staff = await getActiveStaff();
 
-        const profileResult = await db.selectFirst<LocalProfile>(
-          `SELECT profile_user_id, staff_id, profile_full_name, role_name, shop_id FROM profiles LIMIT 1;`,
-        );
+        if (staff) {
+          const shopResult = await db.selectFirst<LocalShop>(
+            `SELECT shop_id, shop_name FROM shops WHERE shop_id = ? LIMIT 1;`,
+            [staff.staff_shop_id]
+          );
+          if (shopResult) setShop(shopResult);
 
-        if (shopResult) setShop(shopResult);
-        if (profileResult) setProfile(profileResult);
+          setProfile({
+            profile_user_id: staff.staff_user_id,
+            staff_id: staff.staff_id,
+            profile_full_name: staff.full_name,
+            role_name: staff.role_name,
+            shop_id: staff.staff_shop_id,
+          });
+        }
+
+        setPendingCount(await getPendingSyncCount(await getDatabase()));
       } catch (error) {
         console.error("Error loading settings data from SQLite:", error);
       } finally {
@@ -260,11 +286,13 @@ export default function SettingsScreen() {
     loadSettingsData();
   }, []);
 
-  // Determine owner status directly from `profiles.role_name`
-  const isOwner = profile?.role_name?.toUpperCase() === "OWNER";
+  // Role of the signed-in staff member (unknown roles count as cashier = least access)
+  const role: StaffRole = normalizeRole(profile?.role_name);
 
-  // Filter allowed sections based on database role
-  const allowedSections = ALL_SECTIONS.filter((s) => !s.ownerOnly || isOwner);
+  // Only the sections this role may see
+  const allowedSections = ALL_SECTIONS.filter((s) =>
+    (s.roles as readonly string[]).includes(role)
+  );
 
   if (loading) {
     return (
@@ -335,6 +363,11 @@ export default function SettingsScreen() {
                             </>
                           )}
                         </TouchableOpacity>
+            <Text className="text-xs text-muted-foreground font-primary text-center mt-3">
+              {pendingCount > 0
+                ? `${pendingCount} item${pendingCount === 1 ? "" : "s"} waiting to upload`
+                : "Everything is uploaded"}
+            </Text>
           </View>
         </ScrollView>
       )}

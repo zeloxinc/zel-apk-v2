@@ -42,6 +42,8 @@ export interface LocalVariant {
   variant_selling_price: number;
   variant_current_stock: number;
   variant_unit_measure: string;
+  variant_min_stock_level: number;
+  variant_is_active: number; // 1 = active, 0 = soft-deleted
   synced: number;
 }
 
@@ -205,6 +207,18 @@ export const initOfflineDatabase = async (): Promise<SQLite.SQLiteDatabase> => {
       key TEXT PRIMARY KEY NOT NULL,
       value TEXT
     );
+
+    -- 14. STOCK ADJUSTMENTS (restocks / corrections waiting to be uploaded)
+    CREATE TABLE IF NOT EXISTS stock_adjustments (
+      adjustment_id TEXT PRIMARY KEY NOT NULL,
+      adjustment_shop_id TEXT NOT NULL,
+      adjustment_variant_id TEXT NOT NULL,
+      adjustment_delta INTEGER NOT NULL,
+      adjustment_reason TEXT,
+      adjustment_staff_id TEXT,
+      adjustment_created_at TEXT NOT NULL,
+      synced INTEGER NOT NULL DEFAULT 0
+    );
   `);
 
   await database.execAsync(`
@@ -218,6 +232,7 @@ export const initOfflineDatabase = async (): Promise<SQLite.SQLiteDatabase> => {
     CREATE INDEX IF NOT EXISTS idx_variants_shop_product_sync ON product_variants (variant_shop_id, variant_product_type_id, synced);
     CREATE INDEX IF NOT EXISTS idx_receipts_shop_sync ON sale_receipts (receipt_shop_id, synced);
     CREATE INDEX IF NOT EXISTS idx_active_invites ON staff_invites (invite_code);
+    CREATE INDEX IF NOT EXISTS idx_adjustments_sync ON stock_adjustments (synced);
   `);
 
   return database;
@@ -232,6 +247,20 @@ export const getDatabase = (): Promise<SQLite.SQLiteDatabase> => {
   }
   return dbPromise;
 };
+
+// SQLite on one connection cannot run two transactions at once. A sale and a background
+// sync overlapping would throw "cannot start a transaction within a transaction", so every
+// write transaction waits its turn here.
+let txQueue: Promise<void> = Promise.resolve();
+
+export function runExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const result = txQueue.then(task);
+  txQueue = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
 
 export const db = {
   async selectAll<T>(query: string, params: unknown[] = []): Promise<T[]> {
@@ -257,14 +286,20 @@ export const db = {
   /**
    * Executes a set of operations inside an atomic transaction.
    * If any query fails, all changes are rolled back automatically.
+   *
+   * RULE: inside the callback use only the `instance` you are given (tx.runAsync,
+   * tx.getFirstAsync ...). Never call db.transaction() again from inside it:
+   * it would wait for itself forever.
    */
   async transaction<T>(action: (instance: SQLite.SQLiteDatabase) => Promise<T>): Promise<T> {
     const instance = await getDatabase();
-    let result: T;
-    await instance.withTransactionAsync(async () => {
-      result = await action(instance);
+    return runExclusive(async () => {
+      let result: T;
+      await instance.withTransactionAsync(async () => {
+        result = await action(instance);
+      });
+      return result!;
     });
-    return result!;
   },
 };
 
@@ -280,6 +315,7 @@ export async function wipeAllTables(instance: SQLite.SQLiteDatabase): Promise<vo
     DELETE FROM staff_profiles;
     DELETE FROM staff_invites;
     DELETE FROM deletions_outbox;
+    DELETE FROM stock_adjustments;
     DELETE FROM settings;
   `);
 }
@@ -287,4 +323,3 @@ export async function wipeAllTables(instance: SQLite.SQLiteDatabase): Promise<vo
 export async function clearLocalData(): Promise<void> {
   await wipeAllTables(await getDatabase());
 }
-

@@ -1,20 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { randomUUID } from "expo-crypto";
-import { db, LocalProfile, LocalVariant } from "@/lib/sqlite/db"; 
-import { productTypes, productVariants, saleItems as mockSaleItems } from "@/lib/db/mock-data";
+import { db, getDatabase } from "@/lib/sqlite/db";
+import { getActiveStaff } from "@/lib/sqlite/session";
+import { executeUplinkOnly } from "@/lib/sqlite/sync";
 
 const LOW_STOCK_THRESHOLD = 5;
-export const CATEGORIES = ["All", "Sugar", "Bread", "Drinks", "Cooking Oil", "Snacks"];
+const UNCATEGORIZED = "Other";
 
 export interface Variant {
   variant_id: string;
   variant_product_type_id: string;
+  variant_shop_id: string;
   variant_name: string;
   variant_sku: string;
   variant_current_stock: number;
+  variant_min_stock_level: number | null;
   variant_selling_price: number;
   variant_unit_measure: string;
-  variant_shop_id: string;
+  product_name: string;
+  category_name: string | null;
+  sold_count: number;
 }
 
 export interface CartItem {
@@ -27,6 +32,9 @@ export interface CompletedSale {
   total: number;
 }
 
+/** Errors with a message that is safe and useful to show to the cashier. */
+class SaleError extends Error {}
+
 export function usePos() {
   const [variants, setVariants] = useState<Variant[]>([]);
   const [loading, setLoading] = useState(true);
@@ -37,76 +45,63 @@ export function usePos() {
   const [paymentMethod, setPaymentMethod] = useState("1");
   const [completedSale, setCompletedSale] = useState<CompletedSale | null>(null);
 
-  // Load variants from SQLite database on mount
-  useEffect(() => {
-    let cancelled = false;
+  const [isSaving, setIsSaving] = useState(false);
+  const [saleError, setSaleError] = useState<string | null>(null);
+  const savingRef = useRef(false); // blocks double taps before React re-renders
 
-    async function loadVariants() {
-      try {
-        let rows = await db.selectAll<LocalVariant>(
-          "SELECT * FROM variants ORDER BY variant_name ASC"
-        );
-
-        // Seed mock data into SQLite if table is empty
-        if (rows.length === 0) {
-          for (const v of productVariants) {
-            await db.run(
-              `INSERT OR REPLACE INTO variants (
-                variant_id, variant_product_type_id, variant_shop_id,
-                variant_name, variant_sku, variant_buying_price,
-                variant_selling_price, variant_current_stock,
-                variant_unit_measure, synced
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-              [
-                v.variant_id,
-                v.variant_product_type_id,
-                v.variant_shop_id || "shop-1",
-                v.variant_name,
-                v.variant_sku,
-                v.variant_buying_price || 0,
-                v.variant_selling_price,
-                v.variant_current_stock,
-                v.variant_unit_measure,
-              ]
-            );
-          }
-          rows = await db.selectAll<LocalVariant>("SELECT * FROM variants");
-        }
-
-        if (!cancelled) {
-          setVariants(rows as Variant[]);
-        }
-      } catch (err) {
-        console.error("Failed to fetch variants from SQLite:", err);
-      } finally {
-        if (!cancelled) setLoading(false);
+  const loadVariants = useCallback(async () => {
+    try {
+      const staff = await getActiveStaff();
+      if (!staff) {
+        setVariants([]);
+        return;
       }
-    }
 
-    loadVariants();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const indexedProductsMap = useMemo(
-    () =>
-      Object.fromEntries(
-        productTypes.map((p) => [p.product_type_id, p.product_type_name])
-      ),
-    []
-  );
-
-  const variantSalesFrequency = useMemo(() => {
-    const map = new Map<string, number>();
-    mockSaleItems.forEach((item: any) => {
-      map.set(
-        item.sale_item_variant_id,
-        (map.get(item.sale_item_variant_id) || 0) + item.sale_item_quantity
+      // Real products of the active shop only, best sellers first.
+      const rows = await db.selectAll<Variant>(
+        `SELECT v.variant_id, v.variant_product_type_id, v.variant_shop_id, v.variant_name,
+                COALESCE(v.variant_sku, '') AS variant_sku,
+                v.variant_current_stock, v.variant_min_stock_level,
+                v.variant_selling_price, COALESCE(v.variant_unit_measure, '') AS variant_unit_measure,
+                p.product_type_name AS product_name,
+                c.category_name AS category_name,
+                COALESCE(f.sold, 0) AS sold_count
+           FROM product_variants v
+           JOIN product_types p ON p.product_type_id = v.variant_product_type_id
+           LEFT JOIN categories c ON c.category_id = p.product_type_category_id
+           LEFT JOIN (
+             SELECT sale_item_variant_id AS vid, SUM(sale_item_quantity) AS sold
+               FROM sale_items GROUP BY sale_item_variant_id
+           ) f ON f.vid = v.variant_id
+          WHERE v.variant_shop_id = ?
+            AND v.variant_is_active = 1
+            AND p.product_type_is_active = 1
+          ORDER BY sold_count DESC, v.variant_name COLLATE NOCASE ASC`,
+        [staff.staff_shop_id]
       );
-    });
-    return map;
+      setVariants(rows);
+    } catch (err) {
+      console.error("Failed to fetch variants from SQLite:", err);
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    loadVariants();
+  }, [loadVariants]);
+
+  // Categories come from the shop's real data
+  const categories = useMemo(() => {
+    const names = new Set<string>();
+    let hasUncategorized = false;
+    for (const v of variants) {
+      if (v.category_name) names.add(v.category_name);
+      else hasUncategorized = true;
+    }
+    const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
+    return ["All", ...sorted, ...(hasUncategorized && sorted.length > 0 ? [UNCATEGORIZED] : [])];
+  }, [variants]);
 
   const handleSearchChange = (val: string) => {
     setSearchQuery(val);
@@ -124,42 +119,32 @@ export function usePos() {
     return map;
   }, [cart]);
 
+  // Already sorted by sales frequency by the query
   const filteredAndSortedVariants = useMemo(() => {
-    const results = variants.filter((variant) => {
-      const parentName = indexedProductsMap[variant.variant_product_type_id] || "";
+    const q = searchQuery.trim().toLowerCase();
 
+    return variants.filter((v) => {
       if (selectedCategory !== "All") {
+        return selectedCategory === UNCATEGORIZED
+          ? !v.category_name
+          : v.category_name === selectedCategory;
+      }
+      if (q) {
         return (
-          parentName.toLowerCase().includes(selectedCategory.toLowerCase()) ||
-          variant.variant_name.toLowerCase().includes(selectedCategory.toLowerCase())
+          v.product_name.toLowerCase().includes(q) ||
+          v.variant_name.toLowerCase().includes(q) ||
+          v.variant_sku.toLowerCase().includes(q)
         );
       }
-
-      if (searchQuery.trim() !== "") {
-        const query = searchQuery.toLowerCase();
-        return (
-          parentName.toLowerCase().includes(query) ||
-          variant.variant_name.toLowerCase().includes(query) ||
-          variant.variant_sku.toLowerCase().includes(query)
-        );
-      }
-
       return true;
     });
-
-    return results.sort((a, b) => {
-      const countA = variantSalesFrequency.get(a.variant_id) || 0;
-      const countB = variantSalesFrequency.get(b.variant_id) || 0;
-      return countB - countA;
-    });
-  }, [variants, indexedProductsMap, selectedCategory, searchQuery, variantSalesFrequency]);
+  }, [variants, selectedCategory, searchQuery]);
 
   const addToCart = (variant: Variant) => {
     if (variant.variant_current_stock <= 0) return;
 
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.variant.variant_id === variant.variant_id);
-      const parentName = indexedProductsMap[variant.variant_product_type_id] || "Product";
 
       if (idx > -1) {
         const currentQty = prev[idx].quantity;
@@ -169,7 +154,7 @@ export function usePos() {
         return updated;
       }
 
-      return [...prev, { variant, productName: parentName, quantity: 1 }];
+      return [...prev, { variant, productName: variant.product_name, quantity: 1 }];
     });
   };
 
@@ -177,12 +162,10 @@ export function usePos() {
     setCart((prev) =>
       prev
         .map((item) => {
-          if (item.variant.variant_id === variantId) {
-            const nextQty = item.quantity + delta;
-            if (nextQty > item.variant.variant_current_stock) return item;
-            return { ...item, quantity: nextQty };
-          }
-          return item;
+          if (item.variant.variant_id !== variantId) return item;
+          const nextQty = item.quantity + delta;
+          if (nextQty > item.variant.variant_current_stock) return item;
+          return { ...item, quantity: nextQty };
         })
         .filter((item) => item.quantity > 0)
     );
@@ -194,76 +177,111 @@ export function usePos() {
     0
   );
 
-  // Persistence logic for saving sales directly to SQLite
-  const completeSale = async () => {
-    if (cart.length === 0) return;
+  /** Returns true when the sale was saved. Never throws; the reason is in `saleError`. */
+  const completeSale = async (): Promise<boolean> => {
+    if (savingRef.current || cart.length === 0) return false;
+
+    savingRef.current = true;
+    setIsSaving(true);
+    setSaleError(null);
+
+    const items = cart; // snapshot: the cart state may change while we save
+    const total = items.reduce((acc, i) => acc + i.variant.variant_selling_price * i.quantity, 0);
 
     try {
+      const staff = await getActiveStaff();
+      if (!staff) throw new SaleError("Your session has expired. Please log in again.");
+
       const receiptId = randomUUID();
       const createdAt = new Date().toISOString();
 
-      // Fetch active profile or use fallback IDs
-      const activeProfile = await db.selectFirst<LocalProfile>(
-        "SELECT shop_id, staff_id FROM profiles LIMIT 1"
-      );
-      const shopId = activeProfile?.shop_id || "shop-1";
-      const staffId = activeProfile?.staff_id || "staff-1";
+      await db.transaction(async (tx) => {
+        // 1. Re-check stock against the database (the screen's copy can be stale)
+        for (const item of items) {
+          const row = await tx.getFirstAsync<{
+            variant_current_stock: number;
+            variant_is_active: number;
+          }>(
+            `SELECT variant_current_stock, variant_is_active
+               FROM product_variants WHERE variant_id = ? AND variant_shop_id = ?`,
+            [item.variant.variant_id, staff.staff_shop_id]
+          );
 
-      // 1. Save receipt to SQLite
-      await db.run(
-        `INSERT INTO sale_receipts (
-          receipt_id, receipt_shop_id, receipt_staff_id,
-          receipt_total_amount, receipt_payment_method_id,
-          receipt_created_at, synced
-        ) VALUES (?, ?, ?, ?, ?, ?, 0)`,
-        [receiptId, shopId, staffId, cartSubtotal, parseInt(paymentMethod, 10), createdAt]
-      );
+          if (!row || row.variant_is_active === 0) {
+            throw new SaleError(`${item.variant.variant_name} is no longer available.`);
+          }
+          if (row.variant_current_stock < item.quantity) {
+            throw new SaleError(
+              `Only ${row.variant_current_stock} left of ${item.variant.variant_name}.`
+            );
+          }
+        }
 
-      // 2. Save items & deduct stock in SQLite
-      for (const item of cart) {
-        const saleItemId = randomUUID();
-
-        await db.run(
-          `INSERT INTO sale_items (
-            sale_item_id, sale_item_receipt_id,
-            sale_item_variant_id, sale_item_quantity,
-            sale_item_unit_price
-          ) VALUES (?, ?, ?, ?, ?)`,
+        // 2. Receipt (waiting to be uploaded)
+        await tx.runAsync(
+          `INSERT INTO sale_receipts (
+             receipt_id, receipt_shop_id, receipt_staff_id, receipt_total_amount,
+             receipt_payment_method_id, receipt_created_at, synced
+           ) VALUES (?, ?, ?, ?, ?, ?, 0)`,
           [
-            saleItemId,
             receiptId,
-            item.variant.variant_id,
-            item.quantity,
-            item.variant.variant_selling_price,
+            staff.staff_shop_id,
+            staff.staff_id,
+            total,
+            parseInt(paymentMethod, 10),
+            createdAt,
           ]
         );
 
-        await db.run(
-          `UPDATE variants
-           SET variant_current_stock = MAX(0, variant_current_stock - ?)
-           WHERE variant_id = ?`,
-          [item.quantity, item.variant.variant_id]
-        );
-      }
+        // 3. Items + local stock. The server deducts stock itself when the receipt
+        //    uploads, so the variant row is NOT marked as changed here.
+        for (const item of items) {
+          await tx.runAsync(
+            `INSERT INTO sale_items (
+               sale_item_id, sale_item_receipt_id, sale_item_variant_id,
+               sale_item_quantity, sale_item_unit_price
+             ) VALUES (?, ?, ?, ?, ?)`,
+            [
+              randomUUID(),
+              receiptId,
+              item.variant.variant_id,
+              item.quantity,
+              item.variant.variant_selling_price,
+            ]
+          );
 
-      // 3. Update in-memory state
-      setVariants((prev) =>
-        prev.map((v) => {
-          const cartItem = cart.find((i) => i.variant.variant_id === v.variant_id);
-          if (!cartItem) return v;
-          return {
-            ...v,
-            variant_current_stock: Math.max(0, v.variant_current_stock - cartItem.quantity),
-          };
-        })
-      );
+          await tx.runAsync(
+            `UPDATE product_variants
+                SET variant_current_stock = variant_current_stock - ?
+              WHERE variant_id = ?`,
+            [item.quantity, item.variant.variant_id]
+          );
+        }
+      });
 
-      setCompletedSale({ total: cartSubtotal });
+      setCompletedSale({ total });
       setCart([]);
       setSearchQuery("");
       setSelectedCategory("All");
+      await loadVariants(); // fresh stock from the database
+
+      // Upload in the background. If the phone is offline this quietly retries later.
+      getDatabase()
+        .then((database) => executeUplinkOnly(database))
+        .catch(() => {});
+
+      return true;
     } catch (err) {
       console.error("Error saving sale to SQLite:", err);
+      setSaleError(
+        err instanceof SaleError ? err.message : "Could not save the sale. Please try again."
+      );
+      // The cart may hold outdated numbers: refresh so the cashier sees the real stock.
+      await loadVariants();
+      return false;
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
     }
   };
 
@@ -271,9 +289,14 @@ export function usePos() {
     loading,
     searchQuery,
     selectedCategory,
+    categories,
+    variantCount: variants.length,
     cart,
     paymentMethod,
     completedSale,
+    isSaving,
+    saleError,
+    clearSaleError: () => setSaleError(null),
     cartQuantitiesMap,
     filteredAndSortedVariants,
     cartTotalItems,

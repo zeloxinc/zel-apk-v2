@@ -7,29 +7,34 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Text } from "@/components/ui/text";
 import { ShoppingCart, CheckCircle } from "lucide-react-native";
-import { usePos, CATEGORIES } from "@/lib/hooks/use-pos";
+import { usePos } from "@/lib/hooks/use-pos";
 import { CartContent } from "./cart-content";
 import { CartSheet } from "./cart-sheet";
 
 export function PosScreen() {
   useEffect(() => {
-     if (Platform.OS === "android") {
-       NavigationBar.setVisibilityAsync("hidden");
-     }
- 
-     return () => {
-       if (Platform.OS === "android") {
-         NavigationBar.setVisibilityAsync("visible");
-       }
-     };
-   }, []);
-  
+    if (Platform.OS === "android") {
+      NavigationBar.setVisibilityAsync("hidden");
+    }
+
+    return () => {
+      if (Platform.OS === "android") {
+        NavigationBar.setVisibilityAsync("visible");
+      }
+    };
+  }, []);
+
   const {
+    loading,
     searchQuery,
     selectedCategory,
+    categories,
+    variantCount,
     cart,
     paymentMethod,
     completedSale,
+    isSaving,
+    saleError,
     cartQuantitiesMap,
     filteredAndSortedVariants,
     cartTotalItems,
@@ -43,8 +48,6 @@ export function PosScreen() {
     resetSale,
     lowStockThreshold,
   } = usePos();
-
-  // Ndege now the complete sale is in teh hook 
 
   const [isCartOpen, setIsCartOpen] = useState(false);
 
@@ -70,7 +73,7 @@ export function PosScreen() {
 
   return (
     <View className="flex-1 bg-background">
-      <StatusBar  hidden />
+      <StatusBar hidden />
       <View className="flex-1 flex-row min-h-0">
         <View className="flex-1 md:w-3/5 lg:w-2/3 md:border-r md:border-border">
           <View className="p-3 gap-2.5 border-b border-border bg-background">
@@ -84,7 +87,7 @@ export function PosScreen() {
 
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               <View className="flex-row gap-2">
-                {CATEGORIES.map((category) => (
+                {categories.map((category) => (
                   <Button
                     key={category}
                     variant={selectedCategory === category ? "default" : "outline"}
@@ -105,10 +108,26 @@ export function PosScreen() {
           </View>
 
           <ScrollView contentContainerClassName="p-3 pb-28 md:pb-3">
+            {!loading && filteredAndSortedVariants.length === 0 && (
+              <View className="items-center py-16 gap-1">
+                <Text className="text-sm font-secondary text-muted-foreground">
+                  {variantCount === 0 ? "No products yet" : "No matching products"}
+                </Text>
+                <Text className="text-xs font-primary text-muted-foreground text-center">
+                  {variantCount === 0
+                    ? "Ask the shop owner to add products."
+                    : "Try a different search or category."}
+                </Text>
+              </View>
+            )}
+
             <View className="flex-row flex-wrap gap-2.5">
               {filteredAndSortedVariants.map((variant) => {
                 const outOfStock = variant.variant_current_stock <= 0;
-                const lowStock = !outOfStock && variant.variant_current_stock <= lowStockThreshold;
+                const lowStock =
+                  !outOfStock &&
+                  variant.variant_current_stock <=
+                    (variant.variant_min_stock_level ?? lowStockThreshold);
                 const itemInCartCount = cartQuantitiesMap.get(variant.variant_id) || 0;
 
                 return (
@@ -177,6 +196,8 @@ export function PosScreen() {
             cartTotalItems={cartTotalItems}
             cartSubtotal={cartSubtotal}
             paymentMethod={paymentMethod}
+            isSaving={isSaving}
+            saleError={saleError}
             onPaymentMethodChange={setPaymentMethod}
             onUpdateQuantity={updateQuantity}
             onCompleteSale={completeSale}
@@ -210,15 +231,15 @@ export function PosScreen() {
         cartTotalItems={cartTotalItems}
         cartSubtotal={cartSubtotal}
         paymentMethod={paymentMethod}
+        isSaving={isSaving}
+        saleError={saleError}
         onPaymentMethodChange={setPaymentMethod}
         onUpdateQuantity={updateQuantity}
-        onCompleteSale={() => {
-          completeSale();
-          setIsCartOpen(false);
+        onCompleteSale={async () => {
+          const saved = await completeSale();
+          if (saved) setIsCartOpen(false); // stays open (showing the message) if the sale failed
         }}
       />
     </View>
   );
 }
-
-// TODO: Empty state after search
