@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { View, Text, TextInput, TouchableOpacity, Alert, ActivityIndicator } from "react-native";
 import { WifiOff, LogOut } from "lucide-react-native";
-import { router } from "expo-router";
 import { supabase } from "@/lib/db/supabase";
 import { db } from "@/lib/sqlite/db";
 import { getActiveStaff, type ActiveStaff } from "@/lib/sqlite/session";
-import { signOut } from "@/lib/hooks/sign-out";
+import { useSignOutFlow } from "@/lib/hooks/use-sign-out-flow";
 import { updateMyProfile } from "@/lib/staff/staff-actions";
+import { AccountDataSection } from "@/components/legal-links";
 
 interface ProfileDetails {
   staff: ActiveStaff;
@@ -107,6 +107,8 @@ export function UserSettings({ isOnline = true }: UserSettingsProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  const { confirmSignOut } = useSignOutFlow();
+
   const [nameInput, setNameInput] = useState("");
   const [phoneInput, setPhoneInput] = useState("");
 
@@ -187,41 +189,6 @@ export function UserSettings({ isOnline = true }: UserSettingsProps) {
     } finally {
       setSaving(false);
     }
-  };
-
-  const attemptSignOut = async (force: boolean) => {
-    try {
-      await signOut(undefined, { force });
-      router.replace("/(auth)/login");
-    } catch (err) {
-      const code = err instanceof Error ? err.message : "";
-
-      if (!force && (code === "SYNC_PHASE_FAILED" || code === "SYNC_VALIDATION_FAILED")) {
-        Alert.alert(
-          "Some data has not been uploaded",
-          code === "SYNC_PHASE_FAILED"
-            ? "We could not reach the server. If you log out now, sales and changes that have not been uploaded will be lost."
-            : "Some sales or changes were rejected by the server. If you log out now they will be lost.",
-          [
-            { text: "Cancel", style: "cancel" },
-            { text: "Log Out Anyway", style: "destructive", onPress: () => attemptSignOut(true) },
-          ]
-        );
-      } else {
-        Alert.alert("Sign out failed", "Could not complete the sign out. Please try again.");
-      }
-    }
-  };
-
-  const handleLogout = () => {
-    Alert.alert(
-      "Log Out",
-      "Your unsent sales and changes are uploaded first. Then this phone's data is cleared.",
-      [
-        { text: "Cancel", style: "cancel" },
-        { text: "Log Out", style: "destructive", onPress: () => attemptSignOut(false) },
-      ]
-    );
   };
 
   if (loading) {
@@ -331,7 +298,7 @@ export function UserSettings({ isOnline = true }: UserSettingsProps) {
         </TouchableOpacity>
 
         <TouchableOpacity
-          onPress={handleLogout}
+          onPress={confirmSignOut}
           activeOpacity={0.8}
           className="flex-row items-center gap-2 px-5 h-11 rounded-xl border border-border bg-card"
         >
@@ -339,6 +306,12 @@ export function UserSettings({ isOnline = true }: UserSettingsProps) {
           <Text className="text-sm font-semibold text-destructive font-secondary">Logout</Text>
         </TouchableOpacity>
       </View>
+
+      <AccountDataSection
+        fullName={staff.full_name}
+        email={details.email}
+        shopName={details.shopName}
+      />
     </View>
   );
 }

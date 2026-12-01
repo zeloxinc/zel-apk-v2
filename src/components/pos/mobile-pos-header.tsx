@@ -1,4 +1,5 @@
-import { View, Text, TouchableOpacity, useWindowDimensions } from "react-native";
+import { useState } from "react";
+import { View, Text, TouchableOpacity } from "react-native";
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -8,69 +9,60 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { X } from "lucide-react-native";
 import { BoringAvatar } from "../boring-avatar";
-// import { FullscreenToggle } from "./fullScreenToggle";
 import { useCurrentStaff } from "@/lib/hooks/use-current-staff";
+import { PosAccountMenu } from "./pos-account-menu";
 
 const BRANDING_PALETTE = ["#f00065", "#fa9f43", "#f9fad2", "#262324", "#b3dbc8"];
-const TABLET_BP = 768;
 
 interface MobilePosHeaderProps {
   title?: string;
+  /** Optional override. By default the avatar opens the account menu. */
   onAvatarClick?: () => void;
 }
 
 export function MobilePosHeader({ title = "POS", onAvatarClick }: MobilePosHeaderProps) {
-  const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { staff, loading } = useCurrentStaff();
   const { name, role } = staff;
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const avatarScale = useSharedValue(1);
-  const backScale = useSharedValue(1);
   const closeScale = useSharedValue(1);
 
   const avatarStyle = useAnimatedStyle(() => ({
     transform: [{ scale: avatarScale.value }],
   }));
-  const backStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: backScale.value }],
-  }));
   const closeStyle = useAnimatedStyle(() => ({
     transform: [{ scale: closeScale.value }],
   }));
 
-  if (width >= TABLET_BP) return null;
+  // Never negative on phones with a small status bar
+  const paddingTop = Math.max(insets.top - 26, 0);
+
+  // NOTE: this header is now shown on tablets too. The navigation bar is hidden on the POS
+  // screen, so without it a tablet cashier had no way to log out or leave the POS.
 
   if (loading) {
     return (
-      <View
-        className="w-full z-40 border-b border-black/[0.06] bg-white"
-        style={{ paddingTop: insets.top - 26 }}
-      >
+      <View className="w-full z-40 border-b border-black/[0.06] bg-white" style={{ paddingTop }}>
         <View className="flex-row items-center justify-between px-4 h-14" />
       </View>
     );
   }
 
-  const isOwner = role === "owner";
+  // Owner and admin: an X back to the sales page. Cashier: an avatar that opens the account menu.
+  const canLeavePos = role === "owner" || role === "manager";
 
   return (
-    <View
-      className="w-full z-40 border-b border-black/[0.06] bg-white"
-      style={{ paddingTop: insets.top - 26 }}
-    >
+    <View className="w-full z-40 border-b border-black/[0.06] bg-white" style={{ paddingTop }}>
       <View className="flex-row items-center justify-between px-4 h-14">
         <View className="flex-row items-center">
-          <Text className="font-zelox text-base tracking-tight text-neutral-900">
-            {title}
-          </Text>
+          <Text className="font-zelox text-base tracking-tight text-neutral-900">{title}</Text>
         </View>
 
         <View className="flex-row items-center gap-3">
-          {/*TODO: Create the fullscreen hook*/}
-          {/*{isOwner && <FullscreenToggle />}*/}
-          {isOwner ? (
+          {canLeavePos ? (
             <TouchableOpacity
               onPress={() => router.push("/sales" as any)}
               activeOpacity={1}
@@ -92,7 +84,7 @@ export function MobilePosHeader({ title = "POS", onAvatarClick }: MobilePosHeade
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
-              onPress={onAvatarClick}
+              onPress={onAvatarClick ?? (() => setMenuOpen(true))}
               activeOpacity={1}
               onPressIn={() => {
                 avatarScale.value = withSpring(0.97, { stiffness: 500 });
@@ -100,7 +92,8 @@ export function MobilePosHeader({ title = "POS", onAvatarClick }: MobilePosHeade
               onPressOut={() => {
                 avatarScale.value = withSpring(1, { stiffness: 500 });
               }}
-              accessibilityLabel="User menu"
+              accessibilityRole="button"
+              accessibilityLabel="Account menu"
             >
               <Animated.View
                 style={avatarStyle}
@@ -112,6 +105,8 @@ export function MobilePosHeader({ title = "POS", onAvatarClick }: MobilePosHeade
           )}
         </View>
       </View>
+
+      <PosAccountMenu open={menuOpen} onClose={() => setMenuOpen(false)} />
     </View>
   );
 }

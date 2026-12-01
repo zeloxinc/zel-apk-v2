@@ -22,9 +22,15 @@ interface MobileSettingsAccordionProps {
   sections: SettingSection[];
 }
 
-function AccordionItem({ section }: { section: SettingSection }) {
-  const [expanded, setExpanded] = useState(false);
-  const rotateAnim = useRef(new Animated.Value(0)).current;
+function AccordionItem({
+  section,
+  defaultExpanded = false,
+}: {
+  section: SettingSection;
+  defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const rotateAnim = useRef(new Animated.Value(defaultExpanded ? 1 : 0)).current;
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === "dark";
 
@@ -91,7 +97,9 @@ export function MobileSettingsAccordion({ sections }: MobileSettingsAccordionPro
   return (
     <View className="w-full gap-0">
       {sections.map((section) => (
-        <AccordionItem key={section.id} section={section} />
+        // With only one section (a cashier only has User Profile) it starts open, so
+        // the profile and Log out button are visible without an extra tap.
+        <AccordionItem key={section.id} section={section} defaultExpanded={sections.length === 1} />
       ))}
     </View>
   );
